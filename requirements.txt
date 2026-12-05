@@ -1,0 +1,11 @@
+pandas
+numpy
+openpyxl
+pyarrow
+matplotlib
+pyyaml
+jupyter
+nbstripout
+scikit-learn
+xgboost
+pytest
