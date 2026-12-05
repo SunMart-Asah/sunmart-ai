@@ -7,6 +7,7 @@ horizon_hari: 7
 path:
   raw: data/raw
   processed: data/processed
+  models: artifacts/models
   reports: artifacts/reports
 
 file:
@@ -23,4 +24,10 @@ tier_sku:
   a_min_hari_terjual: 30
   b_min_hari_terjual: 10
 
+evaluasi:
+  test_origin_pertama: "2026-10-05"
+  test_origin_terakhir: "2026-11-23"
+  langkah_hari: 7
+  min_riwayat_hari: 56
+  
 seed: 42
