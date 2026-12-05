@@ -1,0 +1,26 @@
+periode:
+  start: "2026-06-01"
+  end: "2026-11-30"
+
+horizon_hari: 7
+
+path:
+  raw: data/raw
+  processed: data/processed
+  reports: artifacts/reports
+
+file:
+  transaksi: Transaksi_Penjualan_Clean.xlsx
+  mutasi: Mutasi_Stok_Clean.xlsx
+  produk: Data_Produk_Clean.xlsx
+  panel: panel_harian.csv
+
+panel:
+  retur_tipe: "RETUR JUAL"
+  awalan_pj: "PJ"
+
+tier_sku:
+  a_min_hari_terjual: 30
+  b_min_hari_terjual: 10
+
+seed: 42
