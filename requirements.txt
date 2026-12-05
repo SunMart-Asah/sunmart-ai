@@ -9,3 +9,8 @@ nbstripout
 scikit-learn
 xgboost
 pytest
+
+# Bisa dipilih buat deep learning
+torch
+tensorflow
+keras
