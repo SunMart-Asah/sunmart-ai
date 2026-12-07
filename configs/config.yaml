@@ -3,6 +3,8 @@ periode:
   end: "2026-11-30"
 
 horizon_hari: 7
+# L: fitur, tier, kelas, dan request produksi /forecast hanya memakai hari [origin - L, origin)
+jendela_riwayat_hari: 56
 
 path:
   raw: data/raw
@@ -20,14 +22,21 @@ panel:
   retur_tipe: "RETUR JUAL"
   awalan_pj: "PJ"
 
+# Tier EDA: hari terjual dari seluruh periode (183 hari). Hanya untuk notebook 02, tidak dipakai pemodelan.
 tier_sku:
   a_min_hari_terjual: 30
   b_min_hari_terjual: 10
 
+# Tier pemodelan: hari terjual dalam 56 hari sebelum tanggal ramal.
+tier_sku_56_hari:
+  a_min_hari_terjual: 10
+  b_min_hari_terjual: 4
+
 evaluasi:
+  validasi_origin_pertama: "2026-09-07"
+  validasi_origin_terakhir: "2026-09-28"
   test_origin_pertama: "2026-10-05"
   test_origin_terakhir: "2026-11-23"
   langkah_hari: 7
-  min_riwayat_hari: 56
-  
+
 seed: 42
