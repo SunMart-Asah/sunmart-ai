@@ -1,9 +1,12 @@
 """XGBoost global dengan objektif Tweedie (kandidat utama). Gaya notebook: fungsi biasa.
 
 Cara pakai:
-- backtest : xgboost(train, test, window, normalize=..., power=..., seed=...) -> satu angka per baris `test`
+- backtest : xgboost(train, test, window, normalize=..., power=..., seed=..., xgb_params=...) -> satu angka per baris `test`
 - produksi : trained = train_xgboost(train, ...)  lalu  predict_xgboost(trained, rows)
 - simpan   : save_xgboost(trained, folder)  dan  load_xgboost(folder)
+
+Setelan default sudah dibekukan dari hasil validasi (`7–28 Sep`, 3 seed):
+`normalize=True`, `power=1.1`, `XGB_PARAMS` dengan `colsample_bytree=1.0`.
 
 Normalisasi (normalize=True), langkah demi langkah:
 1. level SKU = rata-rata jualan per minggu dalam 56 hari = qty_sum_56 / 8 (paling kecil 1/8 supaya tidak dibagi 0)
@@ -32,7 +35,7 @@ XGB_PARAMS = {
     "max_depth": 6,
     "min_child_weight": 5,
     "subsample": 0.8,
-    "colsample_bytree": 0.8,
+    "colsample_bytree": 1.0,
     "tree_method": "hist",
     "n_jobs": -1,
 }
@@ -55,7 +58,7 @@ def make_X(rows, features, normalize):
     return X
 
 
-def train_xgboost(train, features=FEATURES, normalize=False, power=1.5, seed=42):
+def train_xgboost(train, features=FEATURES, normalize=True, power=1.1, seed=42, xgb_params=None):
     """Latih model dari tabel latih (kolom fitur + target). Mengembalikan dict berisi model dan setelannya."""
     X = make_X(train, features, normalize)
     y = train["target"].to_numpy(dtype=float)
@@ -66,7 +69,12 @@ def train_xgboost(train, features=FEATURES, normalize=False, power=1.5, seed=42)
         y = y / level
         weight = level
 
-    params = {**XGB_PARAMS, "tweedie_variance_power": power, "random_state": seed}
+    params = {
+        **XGB_PARAMS,
+        **(xgb_params or {}),
+        "tweedie_variance_power": power,
+        "random_state": seed,
+    }
     model = xgb.XGBRegressor(**params)
     model.fit(X, y, sample_weight=weight)
     return {"model": model, "features": list(features), "normalize": normalize, "params": params}
@@ -81,9 +89,16 @@ def predict_xgboost(trained, rows):
     return np.clip(pred, 0, None)
 
 
-def xgboost(train, test, window, features=FEATURES, normalize=False, power=1.5, seed=42):
+def xgboost(train, test, window, features=FEATURES, normalize=True, power=1.1, seed=42, xgb_params=None):
     """Latih lalu ramal dalam satu langkah (dipakai backtest). `window` tidak dipakai: fitur sudah ada di tabel."""
-    trained = train_xgboost(train, features=features, normalize=normalize, power=power, seed=seed)
+    trained = train_xgboost(
+        train,
+        features=features,
+        normalize=normalize,
+        power=power,
+        seed=seed,
+        xgb_params=xgb_params,
+    )
     return predict_xgboost(trained, test)
 
 
