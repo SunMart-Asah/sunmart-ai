@@ -8,6 +8,8 @@ jupyter
 nbstripout
 scikit-learn
 xgboost
+fastapi
+uvicorn
 pytest
 
 # Bisa dipilih buat deep learning
