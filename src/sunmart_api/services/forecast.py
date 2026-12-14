@@ -45,7 +45,7 @@ def _build_wide_window(
     start_date: date,
     as_of_date: date,
     sales: list[dict[str, Any]],
-    sku_ids: list[str] | None,
+    product_skus: list[str] | None,
     lookback: int,
 ) -> pd.DataFrame:
     """Validate 56-day sales input and pivot into a dense SKU x date table."""
@@ -56,7 +56,7 @@ def _build_wide_window(
         )
 
     all_dates = pd.date_range(start_date, as_of_date, freq="D")
-    requested_skus = {str(s) for s in (sku_ids or [])}
+    requested_skus = {str(s) for s in (product_skus or [])}
 
     if not sales:
         if not requested_skus:
@@ -88,7 +88,7 @@ def run_forecast(
     sales: list[dict[str, Any]],
     cfg: dict[str, Any],
     model_bundle: dict[str, Any],
-    sku_ids: list[str] | None = None,
+    products: list[dict[str, Any]] | None = None,
     history_days: int | None = None,
 ) -> dict[str, Any]:
     """Produce 7-day forecasts for Tier A and deterministic statuses for Tier B/C."""
@@ -97,7 +97,8 @@ def run_forecast(
     tier_cfg = cfg["tier_sku_56_hari"]
     origin_date = as_of_date + timedelta(days=1)
 
-    wide = _build_wide_window(start_date, as_of_date, sales, sku_ids, lookback)
+    product_map = {str(p["sku_id"]): p for p in (products or [])}
+    wide = _build_wide_window(start_date, as_of_date, sales, list(product_map) or None, lookback)
     if len(wide) == 0:
         return {
             "origin_date": origin_date,
@@ -123,6 +124,7 @@ def run_forecast(
         dclass = str(dclasses.iloc[idx])
         qty_56 = float(feats["qty_sum_56"].iloc[idx])
         max_w = float(feats["max_weekly_qty_8w"].iloc[idx])
+        meta = product_map.get(str(sku_id), {})
 
         if insufficient_store_history or tier == "C":
             status = "riwayat_kurang"
@@ -139,6 +141,8 @@ def run_forecast(
 
         items.append({
             "sku_id": str(sku_id),
+            "item_name": meta.get("item_name"),
+            "category": meta.get("category"),
             "tier": tier,
             "demand_class": dclass,
             "forecast_7d": forecast_7d,

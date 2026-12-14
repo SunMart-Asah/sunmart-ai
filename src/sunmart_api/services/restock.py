@@ -104,6 +104,8 @@ def run_restock(
                 reasons.append("tanpa_usulan_restock")
             out_items.append({
                 "sku_id": item["sku_id"],
+                "item_name": item.get("item_name"),
+                "category": item.get("category"),
                 "tier": tier,
                 "current_stock": stock,
                 "forecast_7d": None,
@@ -145,6 +147,8 @@ def run_restock(
 
             out_items.append({
                 "sku_id": item["sku_id"],
+                "item_name": item.get("item_name"),
+                "category": item.get("category"),
                 "tier": tier,
                 "current_stock": stock,
                 "forecast_7d": None,
@@ -166,6 +170,8 @@ def run_restock(
             status = "Cek manual" if stock <= 0 else "Aman"
             out_items.append({
                 "sku_id": item["sku_id"],
+                "item_name": item.get("item_name"),
+                "category": item.get("category"),
                 "tier": tier,
                 "current_stock": stock,
                 "forecast_7d": None,
@@ -205,6 +211,8 @@ def run_restock(
 
         out_items.append({
             "sku_id": item["sku_id"],
+            "item_name": item.get("item_name"),
+            "category": item.get("category"),
             "tier": tier,
             "current_stock": stock,
             "forecast_7d": round(f7, 2),

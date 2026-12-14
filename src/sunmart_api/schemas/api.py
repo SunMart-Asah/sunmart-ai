@@ -11,6 +11,13 @@ class HealthResponse(BaseModel):
     status: str
     model_version: str
     last_train_origin: str | None = None
+    supabase_configured: bool = False
+
+
+class ProductMeta(BaseModel):
+    sku_id: str = Field(..., min_length=1)
+    item_name: str | None = None
+    category: str | None = None
 
 
 class SaleRecord(BaseModel):
@@ -22,13 +29,15 @@ class SaleRecord(BaseModel):
 class ForecastRequest(BaseModel):
     as_of_date: date
     start_date: date
+    products: list[ProductMeta] | None = None
     sales: list[SaleRecord] = Field(default_factory=list)
-    sku_ids: list[str] | None = None
     history_days: int | None = Field(default=None, ge=0)
 
 
 class ForecastItem(BaseModel):
     sku_id: str
+    item_name: str | None = None
+    category: str | None = None
     tier: Literal["A", "B", "C"]
     demand_class: str
     forecast_7d: float | None
@@ -44,11 +53,22 @@ class ForecastResponse(BaseModel):
     horizon_days: int
     model_version: str
     generated_at: datetime
+    saved_to_store: bool = False
+    items: list[ForecastItem]
+
+
+class ForecastListResponse(BaseModel):
+    origin_date: date | None
+    horizon_days: int = 7
+    model_version: str | None = None
+    total: int
     items: list[ForecastItem]
 
 
 class RestockInputItem(BaseModel):
     sku_id: str = Field(..., min_length=1)
+    item_name: str | None = None
+    category: str | None = None
     forecast_7d: float | None = Field(default=None, ge=0.0)
     tier: Literal["A", "B", "C"]
     current_stock: float
@@ -81,6 +101,8 @@ class RestockRequest(BaseModel):
 
 class RestockOutputItem(BaseModel):
     sku_id: str
+    item_name: str | None = None
+    category: str | None = None
     tier: Literal["A", "B", "C"]
     current_stock: float
     forecast_7d: float | None
