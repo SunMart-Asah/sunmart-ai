@@ -40,3 +40,28 @@ evaluasi:
   langkah_hari: 7
 
 seed: 42
+
+restock:
+  lead_time_days: 2
+  review_period_days: 7
+  safety_mode: "service_level"
+  service_level: 0.9
+  safety_percent: 0.2
+  stale_forecast_days: 7
+  # Dikalibrasi dari validasi (7-28 Sep 2026, Tier A n=1.904) per demand_class; lipatan uji tidak disentuh
+  safety_quantiles:
+    "0.8":
+      smooth: {rel: 0.2137, abs: 21.1608}
+      erratic: {rel: 0.6086, abs: 23.8399}
+      intermittent: {rel: 0.7454, abs: 3.0808}
+      lumpy: {rel: 0.4893, abs: 2.9572}
+    "0.9":
+      smooth: {rel: 0.4049, abs: 30.1781}
+      erratic: {rel: 1.0555, abs: 43.6199}
+      intermittent: {rel: 1.6055, abs: 7.1683}
+      lumpy: {rel: 1.1285, abs: 6.8427}
+    "0.95":
+      smooth: {rel: 0.4372, abs: 49.2023}
+      erratic: {rel: 1.4283, abs: 78.4428}
+      intermittent: {rel: 1.9667, abs: 10.6285}
+      lumpy: {rel: 1.7822, abs: 13.0473}
