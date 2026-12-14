@@ -1,12 +1,13 @@
 """Restock recommendation endpoint router."""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
-from sunmart_api.services.restock import run_restock
+from sunmart_api.auth import require_api_key
 from sunmart_api.schemas.api import RestockRequest, RestockResponse
+from sunmart_api.services.restock import run_restock
 
-router = APIRouter(tags=["restock"])
+router = APIRouter(tags=["restock"], dependencies=[Depends(require_api_key)])
 
 
 @router.post("/restock", response_model=RestockResponse)

@@ -1,0 +1,200 @@
+"""Supabase REST repository for storing and reading forecast snapshots."""
+from __future__ import annotations
+
+import os
+import re
+from datetime import date
+from typing import Any
+
+import httpx
+
+BATCH_SIZE = 500
+
+
+class SupabaseConfigError(RuntimeError):
+    """Raised when Supabase credentials are missing for read endpoints."""
+
+
+def _supabase_settings() -> tuple[str, str]:
+    url = os.getenv("SUPABASE_URL", "").strip().rstrip("/").removesuffix("/rest/v1").rstrip("/")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    return url, key
+
+
+def is_supabase_configured() -> bool:
+    url, key = _supabase_settings()
+    return bool(url and key)
+
+
+def _headers(key: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    hdrs = {
+        "apikey": key,
+        "Content-Type": "application/json",
+    }
+    # Supabase `sb_secret_*` keys are non-JWTs; only send Bearer for legacy JWT keys.
+    if not key.startswith("sb_secret_"):
+        hdrs["Authorization"] = f"Bearer {key}"
+    if extra:
+        hdrs.update(extra)
+    return hdrs
+
+
+def _http_error_detail(exc: httpx.HTTPError) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        body = exc.response.text.strip()
+        if body:
+            return f"{exc} | body={body[:300]}"
+    return str(exc)
+
+
+def _parse_total_from_range(content_range: str | None, fallback: int) -> int:
+    if not content_range or "/" not in content_range:
+        return fallback
+    total_part = content_range.rsplit("/", 1)[-1].strip()
+    return int(total_part) if total_part.isdigit() else fallback
+
+
+def save_forecast_snapshot(
+    result: dict[str, Any],
+    as_of_date: date,
+    client: httpx.Client | None = None,
+) -> bool:
+    """Upsert `public.forecasts` header and `public.forecast_items` rows. Returns False if unconfigured."""
+    url, key = _supabase_settings()
+    if not url or not key:
+        return False
+
+    items = result.get("items", [])
+    if not items:
+        return True
+
+    forecasts_url = f"{url}/rest/v1/forecasts"
+    items_url = f"{url}/rest/v1/forecast_items"
+    header_payload = {
+        "origin_date": str(result["origin_date"]),
+        "as_of_date": str(as_of_date),
+        "horizon_days": int(result["horizon_days"]),
+        "model_version": result["model_version"],
+        "generated_at": result["generated_at"].isoformat(),
+    }
+
+    owns_client = client is None
+    http = client or httpx.Client(timeout=15.0)
+    try:
+        header_resp = http.post(
+            forecasts_url,
+            params={"on_conflict": "origin_date"},
+            headers=_headers(key, {"Prefer": "resolution=merge-duplicates,return=representation"}),
+            json=header_payload,
+        )
+        header_resp.raise_for_status()
+        forecast_id = header_resp.json()[0]["id"]
+
+        rows = [
+            {
+                "forecast_id": forecast_id,
+                "sku_id": item["sku_id"],
+                "item_name": item.get("item_name"),
+                "category": item.get("category"),
+                "tier": item["tier"],
+                "demand_class": item["demand_class"],
+                "status": item["status"],
+                "forecast_7d": item["forecast_7d"],
+                "sold_days_56": int(item["sold_days_56"]),
+                "qty_56": float(item["qty_56"]),
+                "max_weekly_qty_8w": float(item["max_weekly_qty_8w"]),
+                "last_sale_date": str(item["last_sale_date"]) if item.get("last_sale_date") else None,
+            }
+            for item in items
+        ]
+
+        item_headers = _headers(key, {"Prefer": "resolution=merge-duplicates,return=minimal"})
+        for i in range(0, len(rows), BATCH_SIZE):
+            resp = http.post(
+                items_url,
+                params={"on_conflict": "forecast_id,sku_id"},
+                headers=item_headers,
+                json=rows[i : i + BATCH_SIZE],
+            )
+            resp.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Gagal menyimpan forecast ke Supabase: {_http_error_detail(exc)}") from exc
+    finally:
+        if owns_client:
+            http.close()
+    return True
+
+
+def fetch_forecasts(
+    origin_date: date | None = None,
+    sku_id: str | None = None,
+    q: str | None = None,
+    tier: str | None = None,
+    status: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Read `public.forecasts` header + filtered `public.forecast_items` from Supabase."""
+    url, key = _supabase_settings()
+    if not url or not key:
+        raise SupabaseConfigError("SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi")
+
+    forecasts_url = f"{url}/rest/v1/forecasts"
+    items_url = f"{url}/rest/v1/forecast_items"
+    owns_client = client is None
+    http = client or httpx.Client(timeout=15.0)
+    try:
+        hdr_params: dict[str, str] = {
+            "select": "id,origin_date,horizon_days,model_version",
+            "limit": "1",
+        }
+        if origin_date is None:
+            hdr_params["order"] = "origin_date.desc"
+        else:
+            hdr_params["origin_date"] = f"eq.{origin_date}"
+
+        hdr_resp = http.get(forecasts_url, params=hdr_params, headers=_headers(key))
+        hdr_resp.raise_for_status()
+        hdr_rows = hdr_resp.json()
+        if not hdr_rows:
+            return {"origin_date": origin_date, "horizon_days": 7, "model_version": None, "total": 0, "items": []}
+        header = hdr_rows[0]
+
+        params: dict[str, str] = {
+            "select": (
+                "sku_id,item_name,category,tier,demand_class,status,"
+                "forecast_7d,sold_days_56,qty_56,max_weekly_qty_8w,last_sale_date"
+            ),
+            "forecast_id": f"eq.{header['id']}",
+            "order": "tier.asc,forecast_7d.desc.nullslast,sku_id.asc",
+            "limit": str(limit),
+            "offset": str(offset),
+        }
+        if sku_id:
+            params["sku_id"] = f"eq.{sku_id}"
+        if tier:
+            params["tier"] = f"eq.{tier}"
+        if status:
+            params["status"] = f"eq.{status}"
+        if q and q.strip():
+            safe_q = re.sub(r"[(),*]", " ", q).strip()
+            if safe_q:
+                params["or"] = f"(sku_id.ilike.*{safe_q}*,item_name.ilike.*{safe_q}*)"
+
+        resp = http.get(items_url, params=params, headers=_headers(key, {"Prefer": "count=exact"}))
+        resp.raise_for_status()
+        rows = resp.json()
+        total = _parse_total_from_range(resp.headers.get("content-range"), len(rows))
+        return {
+            "origin_date": header["origin_date"],
+            "horizon_days": header["horizon_days"],
+            "model_version": header["model_version"],
+            "total": total,
+            "items": rows,
+        }
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Gagal membaca forecast dari Supabase: {_http_error_detail(exc)}") from exc
+    finally:
+        if owns_client:
+            http.close()

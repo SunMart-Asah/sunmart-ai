@@ -5,3 +5,5 @@ scikit-learn
 xgboost
 fastapi
 uvicorn
+httpx
+python-dotenv
