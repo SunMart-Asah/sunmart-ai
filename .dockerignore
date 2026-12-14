@@ -19,4 +19,5 @@ artifacts/reports/
 artifacts/models/tf_mlp_final/
 artifacts/models/*val_example/
 compose.yaml
+sql/
 src/sunmart_api/Dockerfile
