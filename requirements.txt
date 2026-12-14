@@ -10,6 +10,8 @@ scikit-learn
 xgboost
 fastapi
 uvicorn
+httpx
+python-dotenv
 pytest
 
 # Bisa dipilih buat deep learning
