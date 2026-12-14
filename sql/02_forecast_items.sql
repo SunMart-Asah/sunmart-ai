@@ -1,16 +1,5 @@
-drop table if exists public.forecasts;
+-- Langkah 2: Jalankan setelah 01_forecasts.sql selesai dibuat.
 drop table if exists public.forecast_items;
-
-create table public.forecasts (
-  id bigint generated always as identity primary key,
-  origin_date date not null unique,
-  as_of_date date not null,
-  horizon_days integer not null default 7,
-  model_version text not null,
-  generated_at timestamptz not null default now()
-);
-
-create index idx_forecasts_origin on public.forecasts (origin_date desc);
 
 create table public.forecast_items (
   forecast_id bigint not null references public.forecasts (id) on delete cascade,
@@ -31,9 +20,6 @@ create table public.forecast_items (
 create index idx_forecast_items_filter on public.forecast_items (forecast_id, tier, status);
 create index idx_forecast_items_sku on public.forecast_items (forecast_id, sku_id);
 
-alter table public.forecasts enable row level security;
 alter table public.forecast_items enable row level security;
-grant usage on schema public to service_role;
-grant all on table public.forecasts, public.forecast_items to service_role;
-grant usage, select on all sequences in schema public to service_role;
--- Tidak ada policy publik anon: akses tabel dilakukan server-to-server via SUPABASE_SERVICE_ROLE_KEY.
+grant all on table public.forecast_items to service_role;
+-- Tidak ada policy publik anon: akses dilakukan server-to-server via SUPABASE_SERVICE_ROLE_KEY.
