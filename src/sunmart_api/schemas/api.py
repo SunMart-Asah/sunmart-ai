@@ -113,8 +113,8 @@ class RestockOutputItem(BaseModel):
     reorder_point: float | None
     suggested_order: int
     status: Literal["Kritis", "Segera restock", "Aman", "Cek manual"]
+    summary: str
     flags: list[str]
-    reason_codes: list[str]
 
 
 class RestockResponse(BaseModel):

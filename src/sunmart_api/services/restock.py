@@ -62,6 +62,16 @@ def _compute_tier_a_safety(
     return 0.5 * ss_rel + 0.5 * ss_abs
 
 
+def _with_warning_notes(base: str, flags: list[str]) -> str:
+    """Append human-readable action warnings when stock or forecast age is flagged."""
+    notes = [base]
+    if "stock_unreliable" in flags:
+        notes.append("Catatan: stok tidak andal, lakukan stock opname.")
+    if "stale_forecast" in flags:
+        notes.append("Catatan: data forecast sudah lebih dari 7 hari.")
+    return " ".join(notes)
+
+
 def run_restock(
     items: list[dict[str, Any]],
     forecast_meta: dict[str, Any],
@@ -85,23 +95,19 @@ def run_restock(
         forecast_7d = item.get("forecast_7d")
 
         flags: list[str] = []
-        reasons: list[str] = []
-
         if stock < 0 or reliability == "Perlu diverifikasi":
             flags.append("stock_unreliable")
-            reasons.append("lakukan_stock_opname")
         if forecast_stale:
             flags.append("stale_forecast")
 
         if item_status == "tidak_laku_30_hari" or tier == "C":
-            suggested_order = 0
             if stock <= 0:
                 status = "Cek manual"
                 flags.append("manual_check")
-                reasons.append("stok_habis_cek_manual")
+                summary = "Riwayat penjualan masih sedikit atau tidak laku >=30 hari dan stok habis/minus; cek fisik secara manual."
             else:
                 status = "Aman"
-                reasons.append("tanpa_usulan_restock")
+                summary = "Riwayat penjualan masih sedikit atau tidak laku >=30 hari; belum perlu restock otomatis."
             out_items.append({
                 "sku_id": item["sku_id"],
                 "item_name": item.get("item_name"),
@@ -114,10 +120,10 @@ def run_restock(
                 "safety_stock": None,
                 "target_stock": None,
                 "reorder_point": None,
-                "suggested_order": suggested_order,
+                "suggested_order": 0,
                 "status": status,
+                "summary": _with_warning_notes(summary, flags),
                 "flags": flags,
-                "reason_codes": reasons,
             })
             continue
 
@@ -126,24 +132,26 @@ def run_restock(
             qty_56 = item.get("qty_56")
             if qty_56 is not None:
                 min_stock = math.ceil(float(qty_56) / 4.0)
-                reasons.append("stok_minimum_rata2_2_minggu")
+                patokan = f"rata-rata 2 minggu ({min_stock} unit)"
             elif item.get("max_weekly_qty_8w") is not None:
                 min_stock = math.ceil(float(item["max_weekly_qty_8w"]))
                 flags.append("fallback_max_weekly")
-                reasons.append("stok_minimum_max_mingguan")
+                patokan = f"penjualan mingguan tertinggi ({min_stock} unit)"
             else:
                 min_stock = 0
                 flags.append("missing_qty_56")
+                patokan = "tanpa riwayat cukup"
 
             suggested_order = max(0, math.ceil(min_stock - stock))
             if stock <= 0:
                 status = "Kritis"
-                reasons.append("stok_kosong")
+                summary = f"Stok habis/minus dari estimasi kasar Tier B ({patokan}); disarankan beli {suggested_order} unit."
             elif stock < min_stock:
                 status = "Segera restock"
-                reasons.append("dibawah_stok_minimum")
+                summary = f"Stok ({stock:g} unit) di bawah estimasi kasar Tier B ({patokan}); disarankan beli {suggested_order} unit."
             else:
                 status = "Aman"
+                summary = f"Stok ({stock:g} unit) masih mencukupi estimasi kasar Tier B ({patokan})."
 
             out_items.append({
                 "sku_id": item["sku_id"],
@@ -159,8 +167,8 @@ def run_restock(
                 "reorder_point": float(min_stock),
                 "suggested_order": suggested_order,
                 "status": status,
+                "summary": _with_warning_notes(summary, flags),
                 "flags": flags,
-                "reason_codes": reasons,
             })
             continue
 
@@ -168,6 +176,11 @@ def run_restock(
         if forecast_7d is None:
             flags.append("missing_forecast_7d")
             status = "Cek manual" if stock <= 0 else "Aman"
+            summary = (
+                "Nilai forecast belum tersedia untuk Tier A dan stok habis/minus; cek manual."
+                if stock <= 0
+                else "Nilai forecast belum tersedia untuk Tier A; belum ada usulan beli."
+            )
             out_items.append({
                 "sku_id": item["sku_id"],
                 "item_name": item.get("item_name"),
@@ -182,32 +195,46 @@ def run_restock(
                 "reorder_point": None,
                 "suggested_order": 0,
                 "status": status,
+                "summary": _with_warning_notes(summary, flags),
                 "flags": flags,
-                "reason_codes": reasons + ["forecast_kosong"],
             })
             continue
 
         f7 = float(forecast_7d)
         daily_rate = f7 / 7.0
         cov_days = params["coverage_days"]
-        if cov_days != 7:
-            flags.append("coverage_extrapolated")
-
         expected_demand = daily_rate * cov_days
         safety_stock = _compute_tier_a_safety(f7, item.get("demand_class"), params, quantiles_cfg, flags)
         target_stock = expected_demand + safety_stock
         reorder_point = daily_rate * params["lead_time_days"] + safety_stock
         days_left = (stock / daily_rate) if daily_rate > 0 else None
         suggested_order = max(0, math.ceil(target_stock - stock))
+        sisa_txt = f"±{days_left:.1f} hari" if days_left is not None else "aman (ramalan 0)"
 
         if stock <= 0 or (days_left is not None and days_left <= params["lead_time_days"]):
             status = "Kritis"
-            reasons.append("stok_habis_sebelum_kiriman")
+            if stock <= 0:
+                summary = f"Stok habis/minus dengan perkiraan permintaan {f7:.1f} unit/7 hari; disarankan beli {suggested_order} unit."
+            else:
+                summary = (
+                    f"Stok tersisa {sisa_txt}, berisiko habis sebelum kiriman tiba "
+                    f"(lead time {params['lead_time_days']} hari); disarankan beli {suggested_order} unit."
+                )
         elif stock <= reorder_point:
             status = "Segera restock"
-            reasons.append("dibawah_reorder_point")
+            summary = (
+                f"Stok ({stock:g} unit, {sisa_txt}) sudah menyentuh batas pesan ulang "
+                f"({reorder_point:.1f} unit); disarankan beli {suggested_order} unit."
+            )
         else:
             status = "Aman"
+            if suggested_order > 0:
+                summary = (
+                    f"Stok ({stock:g} unit, {sisa_txt}) di atas batas pesan ulang ({reorder_point:.1f} unit); "
+                    f"bisa tambah {suggested_order} unit jika ingin penuh ke target ({target_stock:.1f} unit)."
+                )
+            else:
+                summary = f"Stok ({stock:g} unit, {sisa_txt}) cukup penuh di atas target ({target_stock:.1f} unit); belum perlu beli."
 
         out_items.append({
             "sku_id": item["sku_id"],
@@ -223,8 +250,8 @@ def run_restock(
             "reorder_point": round(reorder_point, 2),
             "suggested_order": suggested_order,
             "status": status,
+            "summary": _with_warning_notes(summary, flags),
             "flags": flags,
-            "reason_codes": reasons,
         })
 
     params_used = {k: v for k, v in params.items() if k != "service_level_key"}
