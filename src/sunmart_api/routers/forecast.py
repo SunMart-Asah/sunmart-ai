@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from sunmart_api.auth import require_api_key
+from sunmart_api.schemas.common import ApiResponse, ok_response
 from sunmart_api.schemas.forecast import (
     ForecastListResponse,
     ForecastQueryParams,
@@ -22,8 +23,8 @@ from sunmart_api.services.forecast_store import (
 router = APIRouter(tags=["forecast"], dependencies=[Depends(require_api_key)])
 
 
-@router.post("/forecast", response_model=ForecastResponse)
-def post_forecast(body: ForecastRequest, request: Request) -> ForecastResponse:
+@router.post("/forecast", response_model=ApiResponse[ForecastResponse])
+def post_forecast(body: ForecastRequest, request: Request) -> ApiResponse[ForecastResponse]:
     """Hitung perkiraan permintaan 7 hari per SKU lalu simpan snapshot ke Supabase."""
     try:
         result = run_forecast(
@@ -43,11 +44,11 @@ def post_forecast(body: ForecastRequest, request: Request) -> ForecastResponse:
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    return ForecastResponse(**result, saved_to_store=saved)
+    return ok_response(ForecastResponse(**result, saved_to_store=saved), message="Forecast berhasil dihitung")
 
 
-@router.get("/forecast", response_model=ForecastListResponse)
-def get_forecast(params: Annotated[ForecastQueryParams, Query()]) -> ForecastListResponse:
+@router.get("/forecast", response_model=ApiResponse[ForecastListResponse])
+def get_forecast(params: Annotated[ForecastQueryParams, Query()]) -> ApiResponse[ForecastListResponse]:
     """Ambil hasil forecast tersimpan dari Supabase (default origin_date terbaru)."""
     try:
         data = fetch_forecasts(
@@ -64,4 +65,4 @@ def get_forecast(params: Annotated[ForecastQueryParams, Query()]) -> ForecastLis
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    return ForecastListResponse(**data)
+    return ok_response(ForecastListResponse(**data), message="Data forecast berhasil diambil")
