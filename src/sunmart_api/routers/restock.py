@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from sunmart_api.auth import require_api_key
-from sunmart_api.schemas.api import RestockRequest, RestockResponse
+from sunmart_api.schemas.restock import RestockRequest, RestockResponse
 from sunmart_api.services.restock import run_restock
 
 router = APIRouter(tags=["restock"], dependencies=[Depends(require_api_key)])
@@ -16,7 +16,7 @@ def post_restock(body: RestockRequest, request: Request) -> RestockResponse:
     try:
         result = run_restock(
             items=[item.model_dump() for item in body.items],
-            forecast_meta=body.forecast_meta.model_dump(),
+            origin_date=body.origin_date,
             cfg=request.app.state.cfg,
             req_params=body.params.model_dump() if body.params else None,
             as_of_date=body.as_of_date,

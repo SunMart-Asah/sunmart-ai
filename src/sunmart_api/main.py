@@ -8,7 +8,7 @@ from fastapi import FastAPI, Request
 
 from sunmart_api.routers.forecast import router as forecast_router
 from sunmart_api.routers.restock import router as restock_router
-from sunmart_api.schemas.api import HealthResponse
+from sunmart_api.schemas.health import HealthResponse
 from sunmart_api.services.forecast import REPO_ROOT, load_config, load_runtime_model
 from sunmart_api.services.forecast_store import is_supabase_configured
 

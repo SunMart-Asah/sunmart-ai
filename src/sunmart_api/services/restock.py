@@ -63,18 +63,15 @@ def _compute_tier_a_safety(
 
 
 def _with_warning_notes(base: str, flags: list[str]) -> str:
-    """Append human-readable action warnings when stock or forecast age is flagged."""
-    notes = [base]
+    """Append human-readable action warning when stock reliability is flagged."""
     if "stock_unreliable" in flags:
-        notes.append("Catatan: stok tidak andal, lakukan stock opname.")
-    if "stale_forecast" in flags:
-        notes.append("Catatan: data forecast sudah lebih dari 7 hari.")
-    return " ".join(notes)
+        return f"{base} Catatan: stok tidak andal, lakukan stock opname."
+    return base
 
 
 def run_restock(
     items: list[dict[str, Any]],
-    forecast_meta: dict[str, Any],
+    origin_date: date | None,
     cfg: dict[str, Any],
     req_params: dict[str, Any] | None = None,
     as_of_date: date | None = None,
@@ -82,9 +79,15 @@ def run_restock(
     """Compute deterministic restock suggestions for Tier A, Tier B, and Tier C SKUs."""
     params = resolve_params(req_params, cfg)
     quantiles_cfg = cfg["restock"]["safety_quantiles"]
-    origin_date = forecast_meta["origin_date"]
     ref_date = as_of_date or origin_date
-    forecast_stale = (ref_date - origin_date).days > params["stale_forecast_days"]
+    forecast_age_days = (ref_date - origin_date).days if (origin_date is not None and ref_date is not None) else 0
+    is_outdated = forecast_age_days > params["stale_forecast_days"]
+    warning = (
+        f"Data forecast sudah berumur {forecast_age_days} hari (per {origin_date}). "
+        "Perbarui forecast jika ada data penjualan baru."
+        if is_outdated
+        else None
+    )
 
     out_items: list[dict[str, Any]] = []
     for item in items:
@@ -97,8 +100,6 @@ def run_restock(
         flags: list[str] = []
         if stock < 0 or reliability == "Perlu diverifikasi":
             flags.append("stock_unreliable")
-        if forecast_stale:
-            flags.append("stale_forecast")
 
         if item_status == "tidak_laku_30_hari" or tier == "C":
             if stock <= 0:
@@ -256,8 +257,9 @@ def run_restock(
 
     params_used = {k: v for k, v in params.items() if k != "service_level_key"}
     return {
+        "origin_date": origin_date,
+        "is_forecast_outdated": is_outdated,
+        "warning": warning,
         "items": out_items,
         "params_used": params_used,
-        "model_version": forecast_meta["model_version"],
-        "origin_date": origin_date,
     }

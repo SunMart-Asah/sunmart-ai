@@ -1,13 +1,17 @@
 """Forecast endpoint router (POST compute + save, GET read from Supabase)."""
 from __future__ import annotations
 
-from datetime import date
-from typing import Literal
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from sunmart_api.auth import require_api_key
-from sunmart_api.schemas.api import ForecastListResponse, ForecastRequest, ForecastResponse
+from sunmart_api.schemas.forecast import (
+    ForecastListResponse,
+    ForecastQueryParams,
+    ForecastRequest,
+    ForecastResponse,
+)
 from sunmart_api.services.forecast import run_forecast
 from sunmart_api.services.forecast_store import (
     SupabaseConfigError,
@@ -43,25 +47,17 @@ def post_forecast(body: ForecastRequest, request: Request) -> ForecastResponse:
 
 
 @router.get("/forecast", response_model=ForecastListResponse)
-def get_forecast(
-    origin_date: date | None = None,
-    sku_id: str | None = None,
-    q: str | None = Query(default=None, description="Cari sku_id atau item_name"),
-    tier: Literal["A", "B", "C"] | None = None,
-    status: Literal["ok", "tidak_menentu", "riwayat_kurang", "tidak_laku_30_hari"] | None = None,
-    limit: int = Query(default=100, ge=1, le=1000),
-    offset: int = Query(default=0, ge=0),
-) -> ForecastListResponse:
+def get_forecast(params: Annotated[ForecastQueryParams, Query()]) -> ForecastListResponse:
     """Ambil hasil forecast tersimpan dari Supabase (default origin_date terbaru)."""
     try:
         data = fetch_forecasts(
-            origin_date=origin_date,
-            sku_id=sku_id,
-            q=q,
-            tier=tier,
-            status=status,
-            limit=limit,
-            offset=offset,
+            origin_date=params.origin_date,
+            sku_id=params.sku_id,
+            q=params.q,
+            tier=params.tier,
+            status=params.status,
+            limit=params.limit,
+            offset=params.offset,
         )
     except SupabaseConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
