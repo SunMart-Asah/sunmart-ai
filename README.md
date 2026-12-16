@@ -5,7 +5,7 @@ Sistem kecerdasan buatan untuk membantu operasional UMKM **Sun Mart** (retail/mi
 2. **Rekomendasi Prioritas Restock (`POST /restock`)** deterministik dalam satuan terkecil (`Kritis`, `Segera restock`, `Aman`, `Cek manual`) dengan stok pengaman per sifat permintaan (`smooth`, `erratic`, `intermittent`, `lumpy`).
 3. **Asisten LLM Agent + RAG + Telegram (`POST /chat`, `GET /chat/history`, `POST /telegram/webhook`)** memakai **Gemini API** (`gemini-3.6-flash`), 4 tool *read-only*, **Supabase `pgvector`** (`gemini-embedding-001`, 768 dimensi), serta riwayat percakapan bersama Web & Telegram (`public.chat_messages`).
 
-> **Batasan sistem:** Sun Mart tetap memakai IPOS untuk kasir dan aplikasi web POS/inventaris yang dibangun tim Full-Stack. Rekomendasi restock bersifat alat bantu keputusan (*read-only*, bukan pembuatan PO otomatis atau pengganti IPOS).
+> **Batasan sistem:** Rekomendasi restock bersifat alat bantu keputusan (*read-only*, bukan pembuatan PO otomatis atau pengganti IPOS).
 
 ---
 
