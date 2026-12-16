@@ -10,8 +10,9 @@ data/knowledge/*
 
 artifacts/models/*
 !artifacts/models/.gitkeep
-src/sunmart_agent/rag/store/*
-!src/sunmart_agent/rag/store/.gitkeep
+# Berisi prediksi per SKU (data Sun Mart): jangan di-commit
+artifacts/reports/*
+!artifacts/reports/.gitkeep
 
 __pycache__/
 *.pyc
