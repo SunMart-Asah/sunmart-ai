@@ -9,8 +9,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from sunmart_api.routers.agent import router as agent_router
 from sunmart_api.routers.forecast import router as forecast_router
 from sunmart_api.routers.restock import router as restock_router
+from sunmart_api.routers.telegram import router as telegram_router
 from sunmart_api.schemas.common import ApiResponse, ok_response
 from sunmart_api.schemas.health import HealthResponse
 from sunmart_api.services.forecast import REPO_ROOT, load_config, load_runtime_model
@@ -68,6 +70,8 @@ async def unhandled_exception_handler(_request: Request, _exc: Exception) -> JSO
 
 app.include_router(forecast_router)
 app.include_router(restock_router)
+app.include_router(agent_router)
+app.include_router(telegram_router)
 
 
 @app.get("/health", response_model=ApiResponse[HealthResponse], tags=["health"])
