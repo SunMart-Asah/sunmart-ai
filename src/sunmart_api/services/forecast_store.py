@@ -96,12 +96,19 @@ def save_forecast_snapshot(
     return True
 
 
+_FORECAST_ORDER_MAP = {
+    "terlaris": "tier.asc,forecast_7d.desc.nullslast,sku_id.asc",
+    "terjarang": "tier.desc,sold_days_56.asc,qty_56.asc,forecast_7d.asc.nullsfirst,sku_id.asc",
+}
+
+
 def fetch_forecasts(
     origin_date: date | None = None,
     sku_id: str | None = None,
     q: str | None = None,
     tier: str | None = None,
     status: str | None = None,
+    sort_by: str = "terlaris",
     limit: int = 100,
     offset: int = 0,
     client: httpx.Client | None = None,
@@ -138,7 +145,7 @@ def fetch_forecasts(
                 "forecast_7d,sold_days_56,qty_56,max_weekly_qty_8w,last_sale_date"
             ),
             "forecast_id": f"eq.{header['id']}",
-            "order": "tier.asc,forecast_7d.desc.nullslast,sku_id.asc",
+            "order": _FORECAST_ORDER_MAP.get(sort_by, _FORECAST_ORDER_MAP["terlaris"]),
             "limit": str(limit),
             "offset": str(offset),
         }
