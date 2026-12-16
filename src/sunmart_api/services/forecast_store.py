@@ -1,50 +1,21 @@
 """Supabase REST repository for storing and reading forecast snapshots."""
 from __future__ import annotations
 
-import os
 import re
 from datetime import date
 from typing import Any
 
 import httpx
 
+from sunmart_api.services.supabase_client import (
+    SupabaseConfigError,
+    http_error_detail as _http_error_detail,
+    is_supabase_configured,
+    supabase_headers as _headers,
+    supabase_settings as _supabase_settings,
+)
+
 BATCH_SIZE = 500
-
-
-class SupabaseConfigError(RuntimeError):
-    """Raised when Supabase credentials are missing for read endpoints."""
-
-
-def _supabase_settings() -> tuple[str, str]:
-    url = os.getenv("SUPABASE_URL", "").strip().rstrip("/").removesuffix("/rest/v1").rstrip("/")
-    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-    return url, key
-
-
-def is_supabase_configured() -> bool:
-    url, key = _supabase_settings()
-    return bool(url and key)
-
-
-def _headers(key: str, extra: dict[str, str] | None = None) -> dict[str, str]:
-    hdrs = {
-        "apikey": key,
-        "Content-Type": "application/json",
-    }
-    # Supabase `sb_secret_*` keys are non-JWTs; only send Bearer for legacy JWT keys.
-    if not key.startswith("sb_secret_"):
-        hdrs["Authorization"] = f"Bearer {key}"
-    if extra:
-        hdrs.update(extra)
-    return hdrs
-
-
-def _http_error_detail(exc: httpx.HTTPError) -> str:
-    if isinstance(exc, httpx.HTTPStatusError):
-        body = exc.response.text.strip()
-        if body:
-            return f"{exc} | body={body[:300]}"
-    return str(exc)
 
 
 def _parse_total_from_range(content_range: str | None, fallback: int) -> int:

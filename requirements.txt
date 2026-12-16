@@ -11,6 +11,7 @@ xgboost
 fastapi
 uvicorn
 httpx
+google-genai
 python-dotenv
 pytest
 
