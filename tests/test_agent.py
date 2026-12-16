@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from sunmart_agent.orchestrator import ask_agent
 from sunmart_agent.prompts.system import SECURITY_REFUSAL_REPLY, SYSTEM_PROMPT, guard_model_reply
+from sunmart_agent.rag.ingest import ingest_corpus
 from sunmart_agent.tools.sunmart_tools import execute_tool
 from sunmart_api.main import app
 from sunmart_channels.telegram.bot import truncate_telegram_text
@@ -87,6 +88,56 @@ def test_mock_tools_and_restock_counts(client: TestClient):
     assert sim["items"][0]["suggested_order"] > top_item["suggested_order"]
     bad_sim = execute_tool("get_restock_recommendation", {"service_level": 0.7})
     assert "error" in bad_sim and bad_sim["items"] == []
+
+    kb = execute_tool("search_knowledge", {"query": "stock_unreliable opname"})
+    assert kb["fallback_local_corpus"] is True
+    assert len(kb["matches"]) >= 1
+
+
+def test_rag_ingest_and_pgvector_retriever(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb-service-test")
+    monkeypatch.setenv("LLM_API_KEY", "gemini-test-key")
+
+    real_client = httpx.Client
+    calls: list[dict] = []
+    fake_vec = [0.01] * 768
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append({"method": req.method, "url": str(req.url), "body": json.loads(req.content) if req.content else None})
+        if req.url.host == "generativelanguage.googleapis.com":
+            assert req.headers.get("x-goog-api-key") == "gemini-test-key"
+            reqs = json.loads(req.content)["requests"]
+            assert reqs[0]["outputDimensionality"] == 768
+            return httpx.Response(200, json={"embeddings": [{"values": fake_vec}]})
+        if req.url.path == "/rest/v1/knowledge_chunks" and req.method in ("DELETE", "POST"):
+            return httpx.Response(201)
+        if req.url.path == "/rest/v1/rpc/match_knowledge":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 1,
+                        "source_file": "01_restock_status_dan_flags.md",
+                        "section_title": "Status Restock — Kritis",
+                        "content": "Kritis berarti stok <= 0 atau sisa hari <= lead time.",
+                        "similarity": 0.91,
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+
+    inserted = ingest_corpus()
+    assert inserted >= 4
+    assert any(c["method"] == "DELETE" and "knowledge_chunks" in c["url"] for c in calls)
+    assert any(c["method"] == "POST" and "knowledge_chunks" in c["url"] for c in calls)
+
+    res = execute_tool("search_knowledge", {"query": "apa arti status Kritis", "top_k": 3})
+    assert res["total"] == 1
+    assert res["matches"][0]["source"] == "01_restock_status_dan_flags.md"
+    assert res["matches"][0]["similarity"] == 0.91
 
 
 def test_chat_endpoint_tool_calling_and_supabase_history(client: TestClient, monkeypatch: pytest.MonkeyPatch):
@@ -300,6 +351,8 @@ def test_security_guard_blocks_prompt_and_env_leaks(
     # Tool fallbacks must not inject env variable names into tool JSON
     prod = execute_tool("get_products", {"query": "Tango"})
     assert "BACKEND_API_BASE_URL" not in prod.get("note", "")
+    kb = execute_tool("search_knowledge", {"query": "stock_unreliable"})
+    assert "SUPABASE" not in kb.get("note", "") and "LLM_API_KEY" not in kb.get("note", "")
 
     real_client = httpx.Client
 
@@ -360,7 +413,7 @@ def test_max_tool_iterations_5_uses_none_mode_for_final_reply(monkeypatch: pytes
     out = ask_agent("Cek beberapa kali")
     assert len(seen_bodies) == 6
     assert seen_bodies[-1]["toolConfig"]["functionCallingConfig"]["mode"] == "NONE"
-    assert len(seen_bodies[-1]["tools"][0]["functionDeclarations"]) == 3
+    assert len(seen_bodies[-1]["tools"][0]["functionDeclarations"]) == 4
     assert out["fallback_used"] is False
     assert out["reply"] == "Ringkasan setelah 5 iterasi."
 

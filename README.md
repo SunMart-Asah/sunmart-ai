@@ -3,7 +3,7 @@
 Sistem kecerdasan buatan untuk membantu operasional UMKM **Sun Mart** (retail/minimarket):
 1. **Perkiraan Permintaan 7 Hari (`POST /forecast`, `GET /forecast`)** per SKU dari riwayat penjualan 56 hari terakhir (`XGBoost Tweedie`).
 2. **Rekomendasi Prioritas Restock (`POST /restock`)** deterministik dalam satuan terkecil (`Kritis`, `Segera restock`, `Aman`, `Cek manual`) dengan stok pengaman per sifat permintaan (`smooth`, `erratic`, `intermittent`, `lumpy`).
-3. **Asisten LLM Agent + Telegram (`POST /chat`, `GET /chat/history`, `POST /telegram/webhook`)** memakai **Gemini API** (`gemini-3.6-flash` via `google-genai`), 3 tool *read-only* (`get_products`, `get_demand_forecast`, `get_restock_recommendation`), serta riwayat percakapan bersama Web & Telegram (`public.chat_messages`).
+3. **Asisten LLM Agent + RAG + Telegram (`POST /chat`, `GET /chat/history`, `POST /telegram/webhook`)** memakai **Gemini API** (`gemini-3.6-flash`), 4 tool *read-only*, **Supabase `pgvector`** (`gemini-embedding-001`, 768 dimensi), serta riwayat percakapan bersama Web & Telegram (`public.chat_messages`).
 
 > **Batasan sistem:** Sun Mart tetap memakai IPOS untuk kasir dan aplikasi web POS/inventaris yang dibangun tim Full-Stack. Rekomendasi restock bersifat alat bantu keputusan (*read-only*, bukan pembuatan PO otomatis atau pengganti IPOS).
 
@@ -18,7 +18,7 @@ Sistem kecerdasan buatan untuk membantu operasional UMKM **Sun Mart** (retail/mi
 
 ## 2. Sumber Data, Preprocessing, & Penanganan Ketidakseimbangan Kelas
 - **Sumber data:** data transaksi nyata Sun Mart `1 Jun – 30 Nov 2026` (`183 hari`, `127.985` baris penjualan, `9.623` SKU) yang diekspor dari IPOS tanpa kolom pelanggan (`KODEPELANGGAN`/`NAMAPELANGGAN` tidak pernah dimuat).
-- **Sumber library:** `pandas`, `numpy`, `scikit-learn`, `xgboost`, `tensorflow`/`keras` *(pembanding)*, `fastapi`, `uvicorn`, `httpx`, `google-genai`, `python-dotenv`, `pyyaml`, `pytest`; layanan eksternal: **Supabase** (PostgreSQL + `pgvector`) dan **Google Gemini API** (`google-genai`: `generate_content`).
+- **Sumber library:** `pandas`, `numpy`, `scikit-learn`, `xgboost`, `tensorflow`/`keras` *(pembanding)*, `fastapi`, `uvicorn`, `httpx`, `google-genai`, `python-dotenv`, `pyyaml`, `pytest`; layanan eksternal: **Supabase** (PostgreSQL + `pgvector`) dan **Google Gemini API** (`google-genai`: `generate_content` & `embed_content`).
 - **Tahapan preprocessing ([`panel.py`](src/sunmart_forecast/data/panel.py), [`build.py`](src/sunmart_forecast/features/build.py)):**
   - Mengeluarkan transaksi retur (`RETUR JUAL`, `582` baris) dan menyamakan satuan permintaan terkecil (`qty_total = QTY x KONVERSI`).
   - Mengubah transaksi menjadi panel harian rapat `SKU x tanggal` (`qty_total = 0` pada hari tanpa penjualan karena toko buka setiap hari).
@@ -50,15 +50,15 @@ Sistem kecerdasan buatan untuk membantu operasional UMKM **Sun Mart** (retail/mi
 
 ---
 
-## 4. Arsitektur Serving API, Agent, & Telegram
+## 4. Arsitektur Serving API, Agent, RAG, & Telegram
 - **FastAPI (`src/sunmart_api/`):**
   - Autentikasi server-to-server `X-API-Key` (`SUNMART_API_KEY`) pada endpoint data, dengan response wrapper seragam `ApiResponse` (`{ code, success, message, data }`) dan global exception handler (`401`, `404`, `422`, `500`, `502`, `503`).
   - Dokumentasi interaktif Swagger tersedia otomatis di `/docs` (OpenAPI 3.x).
   - **Endpoint utama:** `GET /health`, `POST /forecast`, `GET /forecast` (`ForecastQueryParams` dengan pagination & filter), `POST /restock` (dengan `summary` Bahasa Indonesia & `is_forecast_outdated`/`warning`), `POST /chat`, `GET /chat/history`, `DELETE /chat/history`, dan `POST /telegram/webhook`.
-  - **Penyimpanan Supabase (`sql/`):** [`01_forecasts.sql`](sql/01_forecasts.sql) -> [`02_forecast_items.sql`](sql/02_forecast_items.sql), [`03_knowledge_chunks.sql`](sql/03_knowledge_chunks.sql) (skema **`pgvector`** disiapkan untuk modul RAG), dan [`04_chat_messages.sql`](sql/04_chat_messages.sql) (`channel = 'web' | 'telegram'`).
-- **Agent & Telegram (`src/sunmart_agent/` & `src/sunmart_channels/telegram/`):**
-  - Prompt terstruktur dengan *few-shot examples* & guardrail kerahasiaan ([`system.py`](src/sunmart_agent/prompts/system.py)), Gemini `generate_content` + *function calling* via SDK `google-genai` maks 5 iterasi ([`gemini.py`](src/sunmart_agent/llm/gemini.py), [`orchestrator.py`](src/sunmart_agent/orchestrator.py)), dan pesan fallback jelas saat `LLM_API_KEY` kosong, timeout, atau terkena batas kuota (`429`).
-  - **3 tool read-only** ([`sunmart_tools.py`](src/sunmart_agent/tools/sunmart_tools.py)): `get_products` (backend `/stock` dengan mock sintetis sementara saat env backend kosong), `get_demand_forecast`, dan `get_restock_recommendation` (agregasi `counts`, `target_stock`, & Top-N di Python).
+  - **Penyimpanan Supabase (`sql/`):** [`01_forecasts.sql`](sql/01_forecasts.sql) -> [`02_forecast_items.sql`](sql/02_forecast_items.sql), [`03_knowledge_chunks.sql`](sql/03_knowledge_chunks.sql) (**`pgvector`** `vector(768)` + RPC `match_knowledge`), dan [`04_chat_messages.sql`](sql/04_chat_messages.sql) (`channel = 'web' | 'telegram'`).
+- **Agent & RAG (`src/sunmart_agent/` & `src/sunmart_channels/telegram/`):**
+  - Prompt terstruktur dengan *few-shot examples* ([`system.py`](src/sunmart_agent/prompts/system.py)), Gemini `generate_content` + *function calling* via SDK `google-genai` maks 5 iterasi ([`gemini.py`](src/sunmart_agent/llm/gemini.py), [`orchestrator.py`](src/sunmart_agent/orchestrator.py)), dan pesan fallback jelas saat `LLM_API_KEY` kosong, timeout, atau terkena batas kuota (`429`).
+  - **4 tool read-only** ([`sunmart_tools.py`](src/sunmart_agent/tools/sunmart_tools.py)): `get_products` (backend `/stock` dengan mock sintetis sementara saat env backend kosong), `get_demand_forecast`, `get_restock_recommendation` (agregasi `counts` & Top-15 di Python), dan `search_knowledge` (Supabase `pgvector`).
   - **Telegram** ([`bot.py`](src/sunmart_channels/telegram/bot.py)): memakai `ask_agent` yang sama, mendukung mode Webhook (`/telegram/webhook`) dan Long Polling, serta otorisasi ketat via `TELEGRAM_ALLOWED_CHAT_IDS`.
 
 ---
@@ -91,16 +91,21 @@ Seluruh 10 skenario diuji otomatis pada [`tests/test_agent.py`](tests/test_agent
    copy .env.example .env
    ```
    Lalu isi `.env` (`SUNMART_API_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `LLM_API_KEY`, dan variabel Telegram bila dipakai) serta jalankan skrip `sql/01_forecasts.sql` s.d. `sql/04_chat_messages.sql` di Supabase SQL Editor.
-2. **Jalankan API (lokal atau Docker Compose) & tes otomatis:**
+2. **Ingest korpus RAG ke Supabase `pgvector`:**
+   ```powershell
+   $env:PYTHONPATH = "src"
+   .venv\Scripts\python.exe -m sunmart_agent.rag.ingest
+   ```
+3. **Jalankan API (lokal atau Docker Compose) & tes otomatis:**
    ```powershell
    $env:PYTHONPATH = "src"
    .venv\Scripts\python.exe -m uvicorn sunmart_api.main:app --host 0.0.0.0 --port 8000
    # atau via Docker:
    docker compose up -d --build
-   # uji otomatis:
+   # uji otomatis (23 tests):
    .venv\Scripts\python.exe -m pytest -q
    ```
-3. **Jalankan Telegram bot mode polling lokal (opsional tanpa HTTPS webhook):**
+4. **Jalankan Telegram bot mode polling lokal (opsional tanpa HTTPS webhook):**
    ```powershell
    $env:PYTHONPATH = "src"
    .venv\Scripts\python.exe -m sunmart_channels.telegram.bot
