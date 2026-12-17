@@ -4,9 +4,9 @@ from __future__ import annotations
 from datetime import date
 
 from sunmart_api.config import backend_settings
+from sunmart_api.services.restock import STATUS_PRIORITY
 
 MAX_TOOL_ITEMS = 20
-STATUS_PRIORITY = {"Kritis": 0, "Segera restock": 1, "Cek manual": 2, "Aman": 3}
 
 
 def clamp_limit(limit: int | None, default: int = 15, ceiling: int = MAX_TOOL_ITEMS) -> int:

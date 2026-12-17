@@ -263,3 +263,72 @@ def run_restock(
         "items": out_items,
         "params_used": params_used,
     }
+
+
+STATUS_PRIORITY = {"Kritis": 0, "Segera restock": 1, "Cek manual": 2, "Aman": 3}
+
+
+def build_restock_inputs_from_products(
+    candidates: list[dict[str, Any]],
+    products: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Join forecast candidates with product stock rows using sku_id first, then barcode."""
+    by_sku: dict[str, dict[str, Any]] = {}
+    by_barcode: dict[str, dict[str, Any]] = {}
+    for prod in products:
+        sku = str(prod.get("sku_id", "")).strip()
+        barcode = str(prod.get("barcode", "")).strip()
+        if sku:
+            by_sku[sku] = prod
+        if barcode:
+            by_barcode[barcode] = prod
+
+    inputs: list[dict[str, Any]] = []
+    for c in candidates:
+        sku = str(c["sku_id"])
+        st = by_sku.get(sku) or by_barcode.get(sku)
+        if st is not None:
+            cur_stock = float(st.get("current_stock", 0.0))
+            reliability = "Perlu diverifikasi" if cur_stock < 0 else "Terverifikasi"
+        else:
+            cur_stock = 0.0
+            reliability = "Belum pernah dicek"
+
+        inputs.append({
+            "sku_id": sku,
+            "item_name": c.get("item_name"),
+            "category": c.get("category"),
+            "tier": c["tier"],
+            "demand_class": c.get("demand_class"),
+            "forecast_7d": c.get("forecast_7d"),
+            "qty_56": c.get("qty_56"),
+            "max_weekly_qty_8w": c.get("max_weekly_qty_8w"),
+            "status": c.get("status"),
+            "current_stock": cur_stock,
+            "stock_reliability": reliability,
+        })
+    return inputs
+
+
+def summarize_restock_counts(items: list[dict[str, Any]]) -> dict[str, int]:
+    """Count evaluated restock items by operational status and stock_unreliable flag."""
+    return {
+        "total_evaluated": len(items),
+        "kritis": sum(1 for i in items if i["status"] == "Kritis"),
+        "segera_restock": sum(1 for i in items if i["status"] == "Segera restock"),
+        "cek_manual": sum(1 for i in items if i["status"] == "Cek manual"),
+        "aman": sum(1 for i in items if i["status"] == "Aman"),
+        "perlu_opname": sum(1 for i in items if "stock_unreliable" in i["flags"]),
+    }
+
+
+def sort_restock_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort restock outputs by urgency status, fewest days remaining, and order quantity."""
+    return sorted(
+        items,
+        key=lambda i: (
+            STATUS_PRIORITY.get(i["status"], 9),
+            i["days_left"] if i["days_left"] is not None else 9999.0,
+            -int(i["suggested_order"]),
+        ),
+    )

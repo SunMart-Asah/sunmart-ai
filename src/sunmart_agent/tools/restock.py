@@ -8,7 +8,6 @@ from pydantic import ValidationError
 
 from sunmart_agent.tools.backend_client import fetch_all_products
 from sunmart_agent.tools.common import (
-    STATUS_PRIORITY,
     backend_settings,
     clamp_limit,
     parse_optional_date,
@@ -17,7 +16,12 @@ from sunmart_agent.tools.forecast import load_forecast_candidates
 from sunmart_agent.tools.mock_inventory import synthetic_stock_for_sku
 from sunmart_api.schemas.restock import RestockParams
 from sunmart_api.services.forecast import load_config
-from sunmart_api.services.restock import run_restock
+from sunmart_api.services.restock import (
+    build_restock_inputs_from_products,
+    run_restock,
+    sort_restock_items,
+    summarize_restock_counts,
+)
 
 RESTOCK_DECLARATION: dict[str, Any] = {
     "name": "get_restock_recommendation",
@@ -54,22 +58,6 @@ RESTOCK_DECLARATION: dict[str, Any] = {
         },
     },
 }
-
-
-def _load_backend_stock_maps(
-    client: httpx.Client | None,
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    products = fetch_all_products(client=client)
-    by_sku: dict[str, dict[str, Any]] = {}
-    by_barcode: dict[str, dict[str, Any]] = {}
-    for it in products:
-        sku = str(it.get("sku_id", "")).strip()
-        barcode = str(it.get("barcode", "")).strip()
-        if sku:
-            by_sku[sku] = it
-        if barcode:
-            by_barcode[barcode] = it
-    return by_sku, by_barcode
 
 
 def get_restock_recommendation(
@@ -127,56 +115,38 @@ def get_restock_recommendation(
 
     base_url, _ = backend_settings()
     is_mock_stock = not bool(base_url)
-    by_sku: dict[str, dict[str, Any]] = {}
-    by_barcode: dict[str, dict[str, Any]] = {}
-    if base_url:
+    candidate_by_sku = {str(c["sku_id"]): c for c in candidates}
+    if is_mock_stock:
+        restock_inputs = []
+        for idx, c in enumerate(candidates):
+            sku = str(c["sku_id"])
+            cur_stock, reliability = synthetic_stock_for_sku(sku, c.get("forecast_7d"), idx)
+            restock_inputs.append({
+                "sku_id": sku,
+                "item_name": c.get("item_name"),
+                "category": c.get("category"),
+                "tier": c["tier"],
+                "demand_class": c.get("demand_class"),
+                "forecast_7d": c.get("forecast_7d"),
+                "qty_56": c.get("qty_56"),
+                "max_weekly_qty_8w": c.get("max_weekly_qty_8w"),
+                "status": c.get("status"),
+                "current_stock": cur_stock,
+                "stock_reliability": reliability,
+            })
+    else:
         try:
-            by_sku, by_barcode = _load_backend_stock_maps(client)
+            products = fetch_all_products(client=client)
         except httpx.HTTPError:
             return {"error": "Gagal mengambil data stok terkini dari layanan inventaris.", "items": []}
-
-    candidate_by_sku = {str(c["sku_id"]): c for c in candidates}
-    restock_inputs = []
-    for idx, c in enumerate(candidates):
-        sku = str(c["sku_id"])
-        if is_mock_stock:
-            cur_stock, reliability = synthetic_stock_for_sku(sku, c.get("forecast_7d"), idx)
-        else:
-            st = by_sku.get(sku) or by_barcode.get(sku)
-            if st is not None:
-                cur_stock = float(st.get("current_stock", 0.0))
-                reliability = "Perlu diverifikasi" if cur_stock < 0 else "Terverifikasi"
-            else:
-                cur_stock = 0.0
-                reliability = "Belum pernah dicek"
-
-        restock_inputs.append({
-            "sku_id": sku,
-            "item_name": c.get("item_name"),
-            "category": c.get("category"),
-            "tier": c["tier"],
-            "demand_class": c.get("demand_class"),
-            "forecast_7d": c.get("forecast_7d"),
-            "qty_56": c.get("qty_56"),
-            "max_weekly_qty_8w": c.get("max_weekly_qty_8w"),
-            "status": c.get("status"),
-            "current_stock": cur_stock,
-            "stock_reliability": reliability,
-        })
+        restock_inputs = build_restock_inputs_from_products(candidates, products)
 
     try:
         result = run_restock(items=restock_inputs, origin_date=snap_origin, cfg=active_cfg, req_params=req_params)
     except ValueError as exc:
         return {"error": str(exc), "items": []}
     all_items = result["items"]
-    counts = {
-        "total_evaluated": len(all_items),
-        "kritis": sum(1 for i in all_items if i["status"] == "Kritis"),
-        "segera_restock": sum(1 for i in all_items if i["status"] == "Segera restock"),
-        "cek_manual": sum(1 for i in all_items if i["status"] == "Cek manual"),
-        "aman": sum(1 for i in all_items if i["status"] == "Aman"),
-        "perlu_opname": sum(1 for i in all_items if "stock_unreliable" in i["flags"]),
-    }
+    counts = summarize_restock_counts(all_items)
 
     filt = all_items
     if only_unreliable:
@@ -187,13 +157,7 @@ def get_restock_recommendation(
     elif sf != "semua":
         filt = [i for i in filt if i["status"].lower() == sf]
 
-    filt.sort(
-        key=lambda i: (
-            STATUS_PRIORITY.get(i["status"], 9),
-            i["days_left"] if i["days_left"] is not None else 9999.0,
-            -int(i["suggested_order"]),
-        )
-    )
+    filt = sort_restock_items(filt)
     compact_items = []
     for i in filt[:safe_limit]:
         src = candidate_by_sku.get(str(i["sku_id"]), {})
