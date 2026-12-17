@@ -9,6 +9,7 @@ import httpx
 from sunmart_agent.tools.common import clamp_limit, parse_optional_date
 from sunmart_agent.tools.mock_inventory import MOCK_FORECAST_DEFAULTS, default_mock_origin
 from sunmart_api.services.forecast_store import fetch_forecasts
+from sunmart_api.services.forecast_sync import sync_and_run_forecast
 from sunmart_api.services.supabase_client import SupabaseConfigError
 
 FORECAST_DECLARATION: dict[str, Any] = {
@@ -162,3 +163,44 @@ def load_forecast_candidates(
         return list(MOCK_FORECAST_DEFAULTS), default_mock_origin(), True
     except SupabaseConfigError:
         return list(MOCK_FORECAST_DEFAULTS), default_mock_origin(), True
+
+
+FORECAST_SYNC_DECLARATION: dict[str, Any] = {
+    "name": "trigger_forecast_sync",
+    "description": (
+        "Khusus admin: tarik penjualan 56 hari terbaru dan master produk dari backend toko, "
+        "hitung ulang perkiraan permintaan 7 hari ke depan, simpan ke Supabase, dan tampilkan ringkasannya."
+    ),
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "as_of_date": {
+                "type": "STRING",
+                "description": "Opsional tanggal tutup penjualan YYYY-MM-DD (kosongkan untuk memakai kemarin WIB).",
+            },
+        },
+    },
+}
+
+
+def trigger_forecast_sync(
+    as_of_date: str | None = None,
+    cfg: dict[str, Any] | None = None,
+    model_bundle: dict[str, Any] | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Admin tool: run `/ml/products` + `/ml/sales` forecast sync pipeline and return compact summary."""
+    try:
+        parsed = parse_optional_date(as_of_date)
+    except ValueError:
+        return {"error": "Format as_of_date harus YYYY-MM-DD."}
+
+    try:
+        return sync_and_run_forecast(
+            as_of_date=parsed,
+            cfg=cfg,
+            model_bundle=model_bundle,
+            client=client,
+        )
+    except (ValueError, RuntimeError) as exc:
+        return {"error": str(exc)}
