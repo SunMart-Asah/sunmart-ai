@@ -1,7 +1,8 @@
 """FastAPI entrypoint for Sun Mart forecasting and restock API."""
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
@@ -9,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from sunmart_api.config import forecast_sync_enabled, telegram_bot_token
 from sunmart_api.routers.agent import router as agent_router
 from sunmart_api.routers.forecast import router as forecast_router
 from sunmart_api.routers.restock import router as restock_router
@@ -17,6 +19,8 @@ from sunmart_api.schemas.common import ApiResponse, ok_response
 from sunmart_api.schemas.health import HealthResponse
 from sunmart_api.services.forecast import REPO_ROOT, load_config, load_runtime_model
 from sunmart_api.services.forecast_store import is_supabase_configured
+from sunmart_api.services.scheduler import scheduler_loop
+from sunmart_channels.telegram.bot import sync_telegram_commands
 
 
 @asynccontextmanager
@@ -25,7 +29,20 @@ async def lifespan(app: FastAPI):
     cfg = load_config()
     app.state.cfg = cfg
     app.state.model_bundle = load_runtime_model(cfg)
-    yield
+    if telegram_bot_token():
+        with suppress(Exception):
+            await asyncio.to_thread(sync_telegram_commands)
+    scheduler_task: asyncio.Task[None] | None = None
+    if forecast_sync_enabled():
+        scheduler_task = asyncio.create_task(scheduler_loop(app.state))
+    app.state.scheduler_task = scheduler_task
+    try:
+        yield
+    finally:
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await scheduler_task
 
 
 app = FastAPI(
