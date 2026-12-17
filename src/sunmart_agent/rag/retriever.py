@@ -1,13 +1,13 @@
 """Gemini embedding client and Supabase pgvector similarity search for RAG."""
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import httpx
 from google.genai import errors, types
 
 from sunmart_agent.llm.gemini import genai_session
+from sunmart_api.config import llm_settings
 from sunmart_api.services.supabase_client import (
     SupabaseConfigError,
     http_error_detail,
@@ -33,7 +33,7 @@ def embed_text(
     client: httpx.Client | None = None,
 ) -> list[float]:
     """Generate a 768-dim embedding via `google-genai` (`gemini-embedding-001`)."""
-    model = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip().removeprefix("models/") or "gemini-embedding-001"
+    _, _, model = llm_settings()
     try:
         with genai_session(
             RAGError,

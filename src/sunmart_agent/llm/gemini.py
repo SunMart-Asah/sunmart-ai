@@ -1,7 +1,6 @@
 """Gemini client backed by the official `google-genai` SDK with function-calling support."""
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -10,7 +9,7 @@ import httpx
 from google import genai
 from google.genai import errors, types
 
-DEFAULT_LLM_MODEL = "gemini-3.6-flash"
+from sunmart_api.config import DEFAULT_LLM_MODEL, llm_settings
 
 
 class LLMServiceError(RuntimeError):
@@ -25,7 +24,7 @@ def genai_session(
     missing_key_msg: str = "LLM_API_KEY belum dikonfigurasi di server",
 ) -> Iterator[genai.Client]:
     """Yield an authenticated `genai.Client` bound to a scoped or injected `httpx.Client`."""
-    api_key = os.getenv("LLM_API_KEY", "").strip()
+    api_key, _, _ = llm_settings()
     if not api_key:
         raise error_cls(missing_key_msg)
 
@@ -53,7 +52,7 @@ def chat_with_tools(
     allow_tool_calls: bool = True,
 ) -> dict[str, Any]:
     """Send conversation and function declarations to Gemini `generate_content`."""
-    model = os.getenv("LLM_MODEL", DEFAULT_LLM_MODEL).strip().removeprefix("models/") or DEFAULT_LLM_MODEL
+    _, model, _ = llm_settings()
     tool_cfg = (
         types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="NONE"))
         if tool_declarations and not allow_tool_calls

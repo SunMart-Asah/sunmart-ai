@@ -1,20 +1,13 @@
 """Shared Supabase PostgREST configuration, headers, and HTTP error formatting."""
 from __future__ import annotations
 
-import os
-
 import httpx
+
+from sunmart_api.config import supabase_settings
 
 
 class SupabaseConfigError(RuntimeError):
     """Raised when Supabase credentials are missing for endpoints that require DB access."""
-
-
-def supabase_settings() -> tuple[str, str]:
-    """Return normalized (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)."""
-    url = os.getenv("SUPABASE_URL", "").strip().rstrip("/").removesuffix("/rest/v1").rstrip("/")
-    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-    return url, key
 
 
 def is_supabase_configured() -> bool:

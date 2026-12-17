@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import hmac
-import os
 
 from fastapi import HTTPException, Security, status
 from fastapi.security import APIKeyHeader
+
+from sunmart_api.config import api_key_setting
 
 _API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
 def require_api_key(api_key: str | None = Security(_API_KEY_HEADER)) -> str:
     """Validate X-API-Key header against SUNMART_API_KEY env var in constant time."""
-    expected = os.getenv("SUNMART_API_KEY", "").strip()
+    expected = api_key_setting()
     if not expected:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import hmac
-import os
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
 
+from sunmart_api.config import telegram_webhook_secret
 from sunmart_api.schemas.common import ApiResponse, ok_response
 from sunmart_channels.telegram.bot import handle_telegram_update
 
@@ -20,7 +20,7 @@ def telegram_webhook(
     secret_token: str | None = Header(default=None, alias="X-Telegram-Bot-Api-Secret-Token"),
 ) -> ApiResponse[dict[str, Any]]:
     """Receive Telegram Bot API webhook updates secured by secret token."""
-    expected = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    expected = telegram_webhook_secret()
     if not expected:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

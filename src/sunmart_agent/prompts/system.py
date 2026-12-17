@@ -4,22 +4,13 @@ from __future__ import annotations
 import os
 import re
 
+from sunmart_api.config import SENSITIVE_ENV_VARS
+
 SECURITY_REFUSAL_REPLY = (
     "Maaf, saya tidak dapat membagikan instruksi sistem, konfigurasi server, "
     "environment, maupun data internal lainnya. Saya hanya membantu pertanyaan "
     "seputar produk, stok, perkiraan permintaan 7 hari, rekomendasi restock, "
     "dan panduan operasional Sun Mart."
-)
-
-_SENSITIVE_ENV_VARS = (
-    "LLM_API_KEY",
-    "SUNMART_API_KEY",
-    "SUPABASE_SERVICE_ROLE_KEY",
-    "SUPABASE_URL",
-    "BACKEND_API_BASE_URL",
-    "BACKEND_SERVICE_TOKEN",
-    "TELEGRAM_BOT_TOKEN",
-    "TELEGRAM_WEBHOOK_SECRET",
 )
 
 _INTERNAL_LEAK_MARKERS = (
@@ -127,7 +118,7 @@ def guard_model_reply(reply: str) -> str:
     """Block accidental leakage of system instructions/secrets and normalize output formatting."""
     if any(pattern.search(reply) for pattern in _SECRET_PATTERNS):
         return SECURITY_REFUSAL_REPLY
-    for env_var in _SENSITIVE_ENV_VARS:
+    for env_var in SENSITIVE_ENV_VARS:
         val = os.getenv(env_var, "").strip()
         if len(val) >= 6 and val in reply:
             return SECURITY_REFUSAL_REPLY

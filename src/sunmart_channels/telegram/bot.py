@@ -1,7 +1,6 @@
 """Thin Telegram bot adapter sharing `ask_agent` orchestrator with Web."""
 from __future__ import annotations
 
-import os
 import time
 from typing import Any
 
@@ -9,12 +8,12 @@ import httpx
 from dotenv import load_dotenv
 
 from sunmart_agent.orchestrator import ask_agent
+from sunmart_api.config import REPO_ROOT, load_yaml_config, telegram_allowed_chat_ids, telegram_bot_token
 from sunmart_api.services.chat_store import (
     clear_chat_history,
     fetch_chat_history,
     save_chat_exchange,
 )
-from sunmart_api.services.forecast import REPO_ROOT, load_config
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 TELEGRAM_MAX_LEN = 4000
@@ -22,8 +21,7 @@ TELEGRAM_MAX_LEN = 4000
 
 def allowed_chat_ids() -> set[str]:
     """Return authorized Telegram chat IDs from TELEGRAM_ALLOWED_CHAT_IDS."""
-    raw = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "")
-    return {part.strip() for part in raw.split(",") if part.strip()}
+    return telegram_allowed_chat_ids()
 
 
 def is_chat_authorized(chat_id: int | str) -> bool:
@@ -45,7 +43,7 @@ def send_telegram_message(
     client: httpx.Client | None = None,
 ) -> bool:
     """Send plain-text message via Telegram Bot API (`sendMessage`)."""
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    token = telegram_bot_token()
     if not token:
         return False
 
@@ -146,11 +144,11 @@ def handle_telegram_update(
 def run_polling() -> None:
     """Simple long-polling runner for local testing without a public HTTPS webhook URL."""
     load_dotenv(REPO_ROOT / ".env")
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    token = telegram_bot_token()
     if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN belum diisi di .env")
 
-    cfg = load_config()
+    cfg = load_yaml_config()
     offset = 0
     print("Telegram bot polling aktif (Ctrl+C untuk berhenti)...")
     with httpx.Client(timeout=35.0) as http:

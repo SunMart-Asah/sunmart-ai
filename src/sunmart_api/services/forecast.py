@@ -2,35 +2,28 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
-import yaml
 
+from sunmart_api.config import REPO_ROOT, load_yaml_config, model_dir_setting
 from sunmart_forecast.features.build import demand_class, make_features, tier_of
 from sunmart_forecast.models.xgboost_model import load_xgboost, predict_xgboost
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 INACTIVE_DAYS_THRESHOLD = 30
 
 
 def load_config(path: str | Path | None = None) -> dict[str, Any]:
     """Load YAML configuration from explicit path, env var, or repo default."""
-    cfg_path = Path(path or os.getenv("SUNMART_CONFIG_PATH") or (REPO_ROOT / "configs/config.yaml"))
-    return yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    return load_yaml_config(path)
 
 
 def load_runtime_model(cfg: dict[str, Any], model_dir: str | Path | None = None) -> dict[str, Any]:
     """Load serialized XGBoost model and metadata once at API startup."""
-    resolved = Path(
-        model_dir
-        or os.getenv("SUNMART_MODEL_DIR")
-        or (REPO_ROOT / cfg["path"]["models"] / "xgboost_final")
-    )
+    resolved = model_dir_setting(cfg, model_dir)
     meta = json.loads((resolved / "metadata.json").read_text(encoding="utf-8"))
     trained = load_xgboost(resolved)
     last_origin = meta.get("last_train_origin", "unknown")
