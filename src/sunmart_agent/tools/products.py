@@ -5,7 +5,8 @@ from typing import Any
 
 import httpx
 
-from sunmart_agent.tools.common import backend_settings, clamp_limit, fetch_backend_stock_page
+from sunmart_agent.tools.backend_client import fetch_all_products
+from sunmart_agent.tools.common import backend_settings, clamp_limit
 from sunmart_agent.tools.mock_inventory import query_mock_products
 
 PRODUCTS_DECLARATION: dict[str, Any] = {
@@ -17,7 +18,7 @@ PRODUCTS_DECLARATION: dict[str, Any] = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "query": {"type": "STRING", "description": "Cari substring nama barang atau sku_id."},
+            "query": {"type": "STRING", "description": "Cari substring nama barang, sku_id, atau barcode."},
             "category": {"type": "STRING", "description": "Filter kategori barang persis."},
             "stock_status": {
                 "type": "STRING",
@@ -37,38 +38,34 @@ def get_products(
     limit: int = 15,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Read product stock status from Full-Stack backend or temporary synthetic mock."""
+    """Read product stock status from Full-Stack `/ml/products` (with TTL cache) or mock."""
     safe_limit = clamp_limit(limit)
-    base_url, token = backend_settings()
+    base_url, _ = backend_settings()
     if not base_url:
         return query_mock_products(query=query, category=category, stock_status=stock_status, limit=safe_limit)
 
     try:
-        page_data = fetch_backend_stock_page(
-            base_url=base_url,
-            token=token,
-            query=query,
-            category=category,
-            stock_status=stock_status,
-            page=1,
-            size=safe_limit,
-            client=client,
-        )
-        items = page_data.get("items", [])
-        return {
-            "is_mock": False,
-            "total_matching": int(page_data.get("total", len(items))),
-            "items": [
-                {
-                    "sku_id": str(it.get("sku") or it.get("sku_id", "")),
-                    "name": it.get("name") or it.get("item_name"),
-                    "category": it.get("category"),
-                    "current_stock": float(it.get("current_stock", 0.0)),
-                    "min_stock": it.get("min_stock"),
-                    "status": it.get("status"),
-                }
-                for it in items[:safe_limit]
-            ],
-        }
+        rows = fetch_all_products(client=client)
     except httpx.HTTPError:
         return {"is_mock": False, "error": "Gagal mengakses data stok dari layanan inventaris saat ini.", "items": []}
+
+    if query and query.strip():
+        needle = query.strip().lower()
+        rows = [
+            r for r in rows
+            if needle in r["sku_id"].lower()
+            or needle in r["barcode"].lower()
+            or needle in (r.get("name") or "").lower()
+        ]
+    if category and category.strip():
+        cat = category.strip().lower()
+        rows = [r for r in rows if (r.get("category") or "").lower() == cat]
+    if stock_status and stock_status.strip():
+        st = stock_status.strip().lower()
+        rows = [r for r in rows if (r.get("status") or "").lower() == st]
+
+    return {
+        "is_mock": False,
+        "total_matching": len(rows),
+        "items": rows[:safe_limit],
+    }

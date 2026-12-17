@@ -6,11 +6,11 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
+from sunmart_agent.tools.backend_client import fetch_all_products
 from sunmart_agent.tools.common import (
     STATUS_PRIORITY,
     backend_settings,
     clamp_limit,
-    fetch_backend_stock_page,
     parse_optional_date,
 )
 from sunmart_agent.tools.forecast import load_forecast_candidates
@@ -56,30 +56,20 @@ RESTOCK_DECLARATION: dict[str, Any] = {
 }
 
 
-def _load_backend_stock_map(
-    base_url: str,
-    token: str,
-    query: str | None,
+def _load_backend_stock_maps(
     client: httpx.Client | None,
-) -> dict[str, dict[str, Any]]:
-    stock_map: dict[str, dict[str, Any]] = {}
-    for page in range(1, 21):
-        data = fetch_backend_stock_page(
-            base_url=base_url,
-            token=token,
-            query=query,
-            page=page,
-            size=500,
-            client=client,
-        )
-        items = data.get("items", [])
-        for it in items:
-            sku = str(it.get("sku") or it.get("sku_id", "")).strip()
-            if sku:
-                stock_map[sku] = it
-        if len(items) < 500 or page * 500 >= int(data.get("total", 0)):
-            break
-    return stock_map
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    products = fetch_all_products(client=client)
+    by_sku: dict[str, dict[str, Any]] = {}
+    by_barcode: dict[str, dict[str, Any]] = {}
+    for it in products:
+        sku = str(it.get("sku_id", "")).strip()
+        barcode = str(it.get("barcode", "")).strip()
+        if sku:
+            by_sku[sku] = it
+        if barcode:
+            by_barcode[barcode] = it
+    return by_sku, by_barcode
 
 
 def get_restock_recommendation(
@@ -135,12 +125,13 @@ def get_restock_recommendation(
             "items": [],
         }
 
-    base_url, token = backend_settings()
+    base_url, _ = backend_settings()
     is_mock_stock = not bool(base_url)
-    stock_map: dict[str, dict[str, Any]] = {}
+    by_sku: dict[str, dict[str, Any]] = {}
+    by_barcode: dict[str, dict[str, Any]] = {}
     if base_url:
         try:
-            stock_map = _load_backend_stock_map(base_url, token, query, client)
+            by_sku, by_barcode = _load_backend_stock_maps(client)
         except httpx.HTTPError:
             return {"error": "Gagal mengambil data stok terkini dari layanan inventaris.", "items": []}
 
@@ -151,7 +142,7 @@ def get_restock_recommendation(
         if is_mock_stock:
             cur_stock, reliability = synthetic_stock_for_sku(sku, c.get("forecast_7d"), idx)
         else:
-            st = stock_map.get(sku)
+            st = by_sku.get(sku) or by_barcode.get(sku)
             if st is not None:
                 cur_stock = float(st.get("current_stock", 0.0))
                 reliability = "Perlu diverifikasi" if cur_stock < 0 else "Terverifikasi"

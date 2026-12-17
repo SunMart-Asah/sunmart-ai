@@ -51,9 +51,9 @@ def supabase_settings() -> tuple[str, str]:
 
 
 def backend_settings() -> tuple[str, str]:
-    """Return (BACKEND_API_BASE_URL, BACKEND_SERVICE_TOKEN)."""
+    """Return (BACKEND_API_BASE_URL, token) using BACKEND_SERVICE_TOKEN or SUNMART_API_KEY."""
     base = os.getenv("BACKEND_API_BASE_URL", "").strip().rstrip("/")
-    token = os.getenv("BACKEND_SERVICE_TOKEN", "").strip()
+    token = os.getenv("BACKEND_SERVICE_TOKEN", "").strip() or api_key_setting()
     return base, token
 
 

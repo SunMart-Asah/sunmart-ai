@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from sunmart_agent.orchestrator import ask_agent
 from sunmart_agent.prompts.system import SECURITY_REFUSAL_REPLY, SYSTEM_PROMPT, guard_model_reply
 from sunmart_agent.rag.ingest import ingest_corpus
+from sunmart_agent.tools.backend_client import clear_products_cache
 from sunmart_agent.tools.sunmart_tools import execute_tool
 from sunmart_api.main import app
 from sunmart_channels.telegram.bot import truncate_telegram_text
@@ -43,9 +44,11 @@ def client(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("BACKEND_SERVICE_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    clear_products_cache()
     with TestClient(app) as tc:
         tc.headers.update({"X-API-Key": TEST_API_KEY})
         yield tc
+    clear_products_cache()
 
 
 def test_mock_tools_and_restock_counts(client: TestClient):
@@ -153,17 +156,25 @@ def test_chat_endpoint_tool_calling_and_supabase_history(client: TestClient, mon
     chat_rows: list[dict] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        if req.url.host == "backend.sunmart.local" and req.url.path == "/stock":
-            assert req.headers.get("authorization") == "Bearer fs-token"
+        if req.url.host == "backend.sunmart.local" and req.url.path == "/ml/products":
+            assert req.headers.get("x-api-key") == "fs-token"
+            assert not req.url.params
             return httpx.Response(
                 200,
                 json={
                     "items": [
-                        {"sku": "00123", "name": "Beras Demo 5kg", "category": "Sembako", "current_stock": 5.0, "min_stock": 10.0, "status": "menipis"}
+                        {
+                            "product_id": 101,
+                            "sku": "00123",
+                            "barcode": "89900123",
+                            "name": "Beras Demo 5kg",
+                            "category": "Sembako",
+                            "price": "65000",
+                            "current_stock": 5.0,
+                            "min_stock": 10.0,
+                        }
                     ],
                     "total": 1,
-                    "page": 1,
-                    "size": 500,
                 },
             )
         if req.url.path == "/rest/v1/forecasts":
@@ -416,6 +427,77 @@ def test_max_tool_iterations_5_uses_none_mode_for_final_reply(monkeypatch: pytes
     assert len(seen_bodies[-1]["tools"][0]["functionDeclarations"]) == 4
     assert out["fallback_used"] is False
     assert out["reply"] == "Ringkasan setelah 5 iterasi."
+
+
+def test_backend_ml_products_filtering_status_and_ttl_cache(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("BACKEND_API_BASE_URL", "https://sun-mart-capstone.vercel.app/api")
+    monkeypatch.delenv("BACKEND_SERVICE_TOKEN", raising=False)
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb-service-test")
+
+    real_client = httpx.Client
+    calls = {"products": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "sun-mart-capstone.vercel.app" and req.url.path == "/api/ml/products":
+            calls["products"] += 1
+            assert req.headers.get("x-api-key") == TEST_API_KEY
+            assert not req.url.params
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"product_id": 1, "sku": "SKU-MIN", "barcode": "899111", "name": "Gula Minus", "category": "Sembako", "price": "15000", "current_stock": -3.0, "min_stock": 10.0},
+                        {"product_id": 2, "sku": "SKU-LOW", "barcode": "899777", "name": "Susu Tipis", "category": "Minuman", "price": "20000", "current_stock": 4.0, "min_stock": 10.0},
+                        {"product_id": 3, "sku": "SKU-OK", "barcode": "899999", "name": "Teh Aman", "category": "Minuman", "price": "8000", "current_stock": 40.0, "min_stock": 10.0},
+                    ],
+                    "total": 3,
+                },
+            )
+        if req.url.path == "/rest/v1/forecasts":
+            return httpx.Response(200, json=[{"id": 9, "origin_date": "2026-12-17", "horizon_days": 7, "model_version": "xgboost_tweedie_2026-11-24"}])
+        if req.url.path == "/rest/v1/forecast_items":
+            if "tier=eq.A" in str(req.url):
+                return httpx.Response(
+                    200,
+                    json=[{
+                        "sku_id": "899777",
+                        "item_name": "Susu Tipis",
+                        "category": "Minuman",
+                        "tier": "A",
+                        "demand_class": "smooth",
+                        "status": "ok",
+                        "forecast_7d": 70.0,
+                        "sold_days_56": 50,
+                        "qty_56": 400.0,
+                        "max_weekly_qty_8w": 80.0,
+                        "last_sale_date": "2026-12-16",
+                    }],
+                    headers={"content-range": "0-0/1"},
+                )
+            return httpx.Response(200, json=[], headers={"content-range": "0-0/0"})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+
+    minus_res = execute_tool("get_products", {"stock_status": "minus"})
+    assert minus_res["is_mock"] is False
+    assert minus_res["total_matching"] == 1
+    assert minus_res["items"][0]["sku_id"] == "SKU-MIN"
+    assert minus_res["items"][0]["status"] == "minus"
+
+    barcode_res = execute_tool("get_products", {"query": "899777", "category": "Minuman"})
+    assert barcode_res["total_matching"] == 1
+    assert barcode_res["items"][0]["status"] == "menipis"
+
+    aman_res = execute_tool("get_products", {"stock_status": "aman"})
+    assert aman_res["total_matching"] == 1 and aman_res["items"][0]["sku_id"] == "SKU-OK"
+
+    restock_res = execute_tool("get_restock_recommendation", {"status_filter": "prioritas"})
+    assert restock_res["is_mock_stock"] is False
+    assert restock_res["items"][0]["sku_id"] == "899777"
+    assert restock_res["items"][0]["current_stock"] == 4.0
+    assert calls["products"] == 1
 
 
 def test_telegram_webhook_auth_commands_and_truncation(client: TestClient, monkeypatch: pytest.MonkeyPatch):

@@ -1,10 +1,7 @@
-"""Shared constants, date/limit helpers, and backend client helpers for agent tools."""
+"""Shared constants and date/limit helpers for agent tools."""
 from __future__ import annotations
 
 from datetime import date
-from typing import Any
-
-import httpx
 
 from sunmart_api.config import backend_settings
 
@@ -26,42 +23,10 @@ def parse_optional_date(raw: str | None) -> date | None:
     return date.fromisoformat(str(raw).strip())
 
 
-def fetch_backend_stock_page(
-    base_url: str,
-    token: str,
-    query: str | None = None,
-    category: str | None = None,
-    stock_status: str | None = None,
-    page: int = 1,
-    size: int = 15,
-    client: httpx.Client | None = None,
-) -> dict[str, Any]:
-    """Fetch product stock rows from the configured Full-Stack backend endpoint."""
-    headers = {"X-API-Key": f"{token}"} if token else {}
-    params: dict[str, str] = {"page": str(page), "size": str(size)}
-    if query:
-        params["q"] = query
-    if category:
-        params["category"] = category
-    if stock_status:
-        params["status"] = stock_status
-
-    owns_client = client is None
-    http = client or httpx.Client(timeout=15.0)
-    try:
-        resp = http.get(f"{base_url}/ml/products", params=params, headers=headers)
-        resp.raise_for_status()
-        return resp.json()
-    finally:
-        if owns_client:
-            http.close()
-
-
 __all__ = [
     "MAX_TOOL_ITEMS",
     "STATUS_PRIORITY",
     "backend_settings",
     "clamp_limit",
-    "fetch_backend_stock_page",
     "parse_optional_date",
 ]
