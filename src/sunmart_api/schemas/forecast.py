@@ -66,3 +66,48 @@ class ForecastListResponse(BaseModel):
     model_version: str | None = None
     total: int
     items: list[ForecastItem]
+
+
+class ForecastSyncRequest(BaseModel):
+    as_of_date: date | None = Field(default=None, description="Tanggal tutup penjualan YYYY-MM-DD (default kemarin WIB)")
+
+
+class ForecastSyncCriticalItem(BaseModel):
+    sku_id: str
+    item_name: str | None = None
+    tier: Literal["A", "B", "C"]
+    status: str
+    current_stock: float
+    forecast_7d: float | None = None
+    suggested_order: int
+
+
+class ForecastSyncResponse(BaseModel):
+    as_of_date: date
+    origin_date: date
+    model_version: str
+    saved_to_store: bool
+    sales_rows_fetched: int
+    sales_rows_used: int
+    total_skus: int
+    tier_counts: dict[str, int]
+    status_counts: dict[str, int]
+    restock_counts: dict[str, int]
+    top_critical: list[ForecastSyncCriticalItem]
+
+
+class ForecastScheduleResponse(BaseModel):
+    enabled: bool
+    frequency: Literal["weekly", "daily"]
+    day_of_week: Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    hour: int
+    minute: int
+    timezone: str = "Asia/Jakarta"
+    scheduler_enabled_env: bool
+    next_run_wib: str | None = None
+    last_run_date_wib: str | None = None
+    last_run_at: str | None = None
+    last_status: str | None = None
+    last_origin_date: str | None = None
+    last_error: str | None = None
+    updated_at: str | None = None
