@@ -12,6 +12,10 @@ from sunmart_api.schemas.forecast import (
     ForecastQueryParams,
     ForecastRequest,
     ForecastResponse,
+    ForecastScheduleResponse,
+    ForecastSyncCriticalItem,
+    ForecastSyncRequest,
+    ForecastSyncResponse,
     ProductMeta,
     SaleRecord,
 )
@@ -23,6 +27,12 @@ from sunmart_api.schemas.restock import (
     RestockParamsUsed,
     RestockRequest,
     RestockResponse,
+)
+from sunmart_api.schemas.telegram import (
+    TelegramUserDeleteResponse,
+    TelegramUserItem,
+    TelegramUserListResponse,
+    TelegramUserUpsertRequest,
 )
 
 __all__ = [
@@ -40,10 +50,18 @@ __all__ = [
     "ForecastItem",
     "ForecastResponse",
     "ForecastListResponse",
+    "ForecastSyncRequest",
+    "ForecastSyncCriticalItem",
+    "ForecastSyncResponse",
+    "ForecastScheduleResponse",
     "RestockInputItem",
     "RestockParams",
     "RestockParamsUsed",
     "RestockRequest",
     "RestockOutputItem",
     "RestockResponse",
+    "TelegramUserUpsertRequest",
+    "TelegramUserItem",
+    "TelegramUserListResponse",
+    "TelegramUserDeleteResponse",
 ]
