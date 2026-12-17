@@ -10,19 +10,29 @@ from fastapi.testclient import TestClient
 
 from sunmart_api.main import app
 from sunmart_api.services import forecast_store
+from sunmart_api.services.telegram_user_store import clear_telegram_users_cache
 
 TEST_API_KEY = "test-sunmart-key"
 
 
 @pytest.fixture()
-def client(monkeypatch: pytest.MonkeyPatch):
+def client(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setattr("sunmart_api.main.load_dotenv", lambda *a, **kw: False)
     monkeypatch.setenv("SUNMART_API_KEY", TEST_API_KEY)
+    monkeypatch.setenv("FORECAST_SYNC_ENABLED", "false")
+    monkeypatch.setenv("FORECAST_SCHEDULE_PATH", str(tmp_path / "forecast_schedule.json"))
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("BACKEND_API_BASE_URL", raising=False)
+    monkeypatch.delenv("BACKEND_SERVICE_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    monkeypatch.delenv("TELEGRAM_ADMIN_CHAT_IDS", raising=False)
+    clear_telegram_users_cache()
     with TestClient(app) as tc:
         tc.headers.update({"X-API-Key": TEST_API_KEY})
         yield tc
+    clear_telegram_users_cache()
 
 
 def _make_sales(sku_id: str, as_of: date, offsets_and_qty: list[tuple[int, float]]) -> list[dict]:
@@ -445,3 +455,165 @@ def test_supabase_store_post_and_get_forecast(client: TestClient, monkeypatch: p
 
     # Non-JWT `sb_secret_*` key must omit `Authorization: Bearer`
     assert forecast_store._headers("sb_secret_abc") == {"apikey": "sb_secret_abc", "Content-Type": "application/json"}
+
+
+def test_forecast_sync_pagination_and_schedule_endpoint(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("BACKEND_API_BASE_URL", "https://sun-mart-capstone.vercel.app/api")
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_sync_test")
+
+    as_of = date(2026, 11, 30)
+    page1_sales = [
+        {"date": str(as_of - timedelta(days=d)), "product_id": 1, "sku": "00123", "qty": 3}
+        for d in range(25)
+    ]
+    # Duplicate (sku, date) on offset 0 (3 + 2 = 5) plus an out-of-window row that must be clipped
+    page2_sales = [
+        {"date": str(as_of - timedelta(days=d)), "product_id": 1, "sku": "00123", "qty": 5}
+        for d in range(25, 50)
+    ] + [
+        {"date": str(as_of), "product_id": 1, "sku": "00123", "qty": 2},
+        {"date": str(as_of - timedelta(days=60)), "product_id": 1, "sku": "00123", "qty": 99},
+    ]
+    total_sales = len(page1_sales) + len(page2_sales)
+    simulate_incomplete = False
+    stored: dict[str, list[dict]] = {"headers": [], "items": []}
+
+    real_client = httpx.Client
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "sun-mart-capstone.vercel.app" and req.url.path == "/api/ml/products":
+            assert req.headers.get("x-api-key") == TEST_API_KEY
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "product_id": 1,
+                            "sku": "00123",
+                            "barcode": "89900123",
+                            "name": "Beras Sync 5kg",
+                            "category": "Sembako",
+                            "price": "65000",
+                            "current_stock": 2.0,
+                            "min_stock": 10.0,
+                        }
+                    ],
+                    "total": 1,
+                },
+            )
+        if req.url.host == "sun-mart-capstone.vercel.app" and req.url.path == "/api/ml/sales":
+            assert req.headers.get("x-api-key") == TEST_API_KEY
+            assert req.url.params["granularity"] == "daily"
+            assert req.url.params["origin_date"] == "2026-11-30"
+            assert req.url.params["size"] == "10000"
+            page = int(req.url.params["page"])
+            if page == 1:
+                return httpx.Response(200, json={"items": page1_sales, "total": total_sales, "page": 1, "size": 10000})
+            if page == 2:
+                if simulate_incomplete:
+                    return httpx.Response(200, json={"items": [], "total": total_sales, "page": 2, "size": 10000})
+                return httpx.Response(200, json={"items": page2_sales, "total": total_sales, "page": 2, "size": 10000})
+            return httpx.Response(200, json={"items": [], "total": total_sales, "page": page, "size": 10000})
+        if req.url.path == "/rest/v1/forecasts":
+            stored["headers"].append(json.loads(req.content))
+            return httpx.Response(201, json=[{"id": 77, "origin_date": "2026-12-01"}])
+        if req.url.path == "/rest/v1/forecast_items":
+            stored["items"].extend(json.loads(req.content))
+            return httpx.Response(201, json=[])
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+
+    sync_res = _unwrap_ok(client.post("/forecast/sync", json={"as_of_date": "2026-11-30"}))
+    assert sync_res["origin_date"] == "2026-12-01"
+    assert sync_res["saved_to_store"] is True
+    assert sync_res["sales_rows_fetched"] == total_sales
+    assert sync_res["sales_rows_used"] == 50
+    assert sync_res["tier_counts"]["A"] == 1
+    assert sync_res["restock_counts"]["kritis"] == 1
+    assert sync_res["top_critical"][0]["sku_id"] == "00123"
+    assert stored["items"][0]["qty_56"] == pytest.approx(202.0)
+
+    # Silent truncation must never happen if backend stops mid-pagination
+    simulate_incomplete = True
+    err_502 = _assert_err(client.post("/forecast/sync", json={"as_of_date": "2026-11-30"}), 502)
+    assert "tidak lengkap" in err_502["message"].lower()
+
+    sched = _unwrap_ok(client.get("/forecast/schedule"))
+    assert sched["enabled"] is True
+    assert sched["frequency"] == "weekly"
+    assert sched["day_of_week"] == "mon"
+    assert sched["hour"] == 6 and sched["minute"] == 0
+    assert sched["timezone"] == "Asia/Jakarta"
+
+
+def test_lifespan_starts_and_stops_scheduler_when_enabled(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    monkeypatch.setattr("sunmart_api.main.load_dotenv", lambda *a, **kw: False)
+    monkeypatch.setenv("SUNMART_API_KEY", TEST_API_KEY)
+    monkeypatch.setenv("FORECAST_SYNC_ENABLED", "true")
+    monkeypatch.setenv("FORECAST_SCHEDULE_PATH", str(tmp_path / "forecast_schedule.json"))
+    with TestClient(app) as tc:
+        assert app.state.scheduler_task is not None
+        assert not app.state.scheduler_task.done()
+        res = _unwrap_ok(tc.get("/forecast/schedule", headers={"X-API-Key": TEST_API_KEY}))
+        assert res["scheduler_enabled_env"] is True
+
+
+def test_telegram_users_rest_api_endpoints(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_users_api")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "12345")
+    monkeypatch.setenv("TELEGRAM_ADMIN_CHAT_IDS", "12345")
+
+    db_users: dict[str, dict] = {}
+    real_client = httpx.Client
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/rest/v1/telegram_users":
+            if req.method == "GET":
+                return httpx.Response(200, json=list(db_users.values()))
+            if req.method == "POST":
+                row = json.loads(req.content)
+                saved = {
+                    "chat_id": str(row["chat_id"]),
+                    "role": row["role"],
+                    "label": row.get("label"),
+                    "added_by": row.get("added_by"),
+                    "created_at": "2026-12-17T23:05:00+07:00",
+                }
+                db_users[saved["chat_id"]] = saved
+                return httpx.Response(201, json=[saved])
+            if req.method == "DELETE":
+                cid = str(req.url.params.get("chat_id", "")).removeprefix("eq.")
+                removed = db_users.pop(cid, None)
+                return httpx.Response(200, json=[removed] if removed else [])
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+
+    _assert_err(client.get("/telegram/users", headers={"X-API-Key": "wrong-key"}), 401)
+    saved_key = client.headers.pop("X-API-Key")
+    try:
+        _assert_err(client.get("/telegram/users"), 401)
+    finally:
+        client.headers["X-API-Key"] = saved_key
+
+    created = _unwrap_ok(
+        client.post(
+            "/telegram/users",
+            json={"chat_id": "555666777", "role": "user", "label": "Kasir 1"},
+        )
+    )
+    assert created["chat_id"] == "555666777" and created["role"] == "user" and created["source"] == "db"
+
+    listed = _unwrap_ok(client.get("/telegram/users"))
+    assert listed["total"] == 2
+    assert {it["chat_id"]: it["role"] for it in listed["items"]} == {"12345": "admin", "555666777": "user"}
+
+    _assert_err(client.post("/telegram/users", json={"chat_id": "bukan-angka", "role": "user"}), 422)
+    _assert_err(client.delete("/telegram/users/12345"), 422)
+
+    deleted = _unwrap_ok(client.delete("/telegram/users/555666777"))
+    assert deleted == {"chat_id": "555666777", "deleted": True}
+    _assert_err(client.delete("/telegram/users/555666777"), 404)

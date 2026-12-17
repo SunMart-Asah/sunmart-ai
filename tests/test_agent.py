@@ -3,17 +3,27 @@ from __future__ import annotations
 
 import json
 
+from datetime import date, datetime, timedelta
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from sunmart_agent.orchestrator import ask_agent
-from sunmart_agent.prompts.system import SECURITY_REFUSAL_REPLY, SYSTEM_PROMPT, guard_model_reply
+from sunmart_agent.prompts.system import SECURITY_REFUSAL_REPLY, SYSTEM_PROMPT, build_system_prompt, guard_model_reply
 from sunmart_agent.rag.ingest import ingest_corpus
 from sunmart_agent.tools.backend_client import clear_products_cache
 from sunmart_agent.tools.sunmart_tools import execute_tool
 from sunmart_api.main import app
-from sunmart_channels.telegram.bot import truncate_telegram_text
+from sunmart_api.services.forecast_sync import WIB_TZ
+from sunmart_api.services.scheduler import (
+    is_schedule_due,
+    load_schedule,
+    run_scheduled_tick,
+    update_schedule,
+)
+from sunmart_api.services.telegram_user_store import clear_telegram_users_cache
+from sunmart_channels.telegram.bot import sync_telegram_commands, truncate_telegram_text
 
 TEST_API_KEY = "test-sunmart-key"
 TEST_TG_SECRET = "test-tg-secret"
@@ -33,10 +43,12 @@ OUT_OF_CONTEXT_PROMPTS = [
 
 
 @pytest.fixture()
-def client(monkeypatch: pytest.MonkeyPatch):
+def client(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setattr("sunmart_api.main.load_dotenv", lambda *a, **kw: False)
     monkeypatch.setenv("SUNMART_API_KEY", TEST_API_KEY)
     monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", TEST_TG_SECRET)
+    monkeypatch.setenv("FORECAST_SYNC_ENABLED", "false")
+    monkeypatch.setenv("FORECAST_SCHEDULE_PATH", str(tmp_path / "forecast_schedule.json"))
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
@@ -44,11 +56,14 @@ def client(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("BACKEND_SERVICE_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    monkeypatch.delenv("TELEGRAM_ADMIN_CHAT_IDS", raising=False)
     clear_products_cache()
+    clear_telegram_users_cache()
     with TestClient(app) as tc:
         tc.headers.update({"X-API-Key": TEST_API_KEY})
         yield tc
     clear_products_cache()
+    clear_telegram_users_cache()
 
 
 def test_mock_tools_and_restock_counts(client: TestClient):
@@ -563,3 +578,378 @@ def test_telegram_webhook_auth_commands_and_truncation(client: TestClient, monke
     assert chat_res.status_code == 200
     assert chat_res.json()["data"]["reply"] == "Stok Demo aman."
     assert sent[-1]["chat_id"] == 12345
+
+
+def test_scheduler_persistence_due_window_and_admin_telegram_controls(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # 1) Default schedule: Monday 06:00 WIB
+    default_state = load_schedule()
+    assert default_state["enabled"] is True
+    assert default_state["frequency"] == "weekly"
+    assert default_state["day_of_week"] == "mon"
+    assert (default_state["hour"], default_state["minute"]) == (6, 0)
+
+    mon_early = datetime(2026, 12, 14, 5, 59, tzinfo=WIB_TZ)
+    mon_due = datetime(2026, 12, 14, 6, 5, tzinfo=WIB_TZ)
+    mon_late = datetime(2026, 12, 14, 6, 20, tzinfo=WIB_TZ)
+    tue_due = datetime(2026, 12, 15, 6, 5, tzinfo=WIB_TZ)
+    assert is_schedule_due(default_state, now=mon_early) is False
+    assert is_schedule_due(default_state, now=mon_due) is True
+    assert is_schedule_due(default_state, now=mon_late) is False
+    assert is_schedule_due(default_state, now=tue_due) is False
+
+    # Dynamic reschedule to Wednesday 07:30 WIB, then test same-day tick + Telegram notification
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-token")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "12345,67890")
+    monkeypatch.setenv("TELEGRAM_ADMIN_CHAT_IDS", "12345")
+    monkeypatch.setenv("BACKEND_API_BASE_URL", "https://sun-mart-capstone.vercel.app/api")
+    monkeypatch.setenv("LLM_API_KEY", "gemini-test-key")
+
+    as_of = date(2026, 12, 15)
+    sales_rows = [{"date": str(as_of - timedelta(days=d)), "sku": "00123", "qty": 4} for d in range(50)]
+    sent_tg: list[dict] = []
+    seen_tool_counts: list[int] = []
+    real_client = httpx.Client
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.telegram.org":
+            sent_tg.append(json.loads(req.content))
+            return httpx.Response(200, json={"ok": True})
+        if req.url.host == "sun-mart-capstone.vercel.app" and req.url.path == "/api/ml/products":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [{"product_id": 1, "sku": "00123", "barcode": "", "name": "Gula Auto", "category": "Sembako", "price": "12000", "current_stock": 1.0, "min_stock": 5.0}],
+                    "total": 1,
+                },
+            )
+        if req.url.host == "sun-mart-capstone.vercel.app" and req.url.path == "/api/ml/sales":
+            return httpx.Response(200, json={"items": sales_rows, "total": len(sales_rows), "page": 1, "size": 10000})
+        if req.url.host == "generativelanguage.googleapis.com":
+            payload = json.loads(req.content)
+            decls = payload["tools"][0]["functionDeclarations"]
+            seen_tool_counts.append(len(decls))
+            contents = payload["contents"]
+            if contents[-1]["role"] == "user" and "text" in contents[-1]["parts"][0]:
+                # Admin asked in natural chat: trigger schedule update
+                if len(decls) == 7:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "candidates": [{
+                                "content": {
+                                    "role": "model",
+                                    "parts": [{
+                                        "functionCall": {
+                                            "name": "manage_forecast_schedule",
+                                            "args": {"action": "update", "frequency": "daily", "hour": 8, "minute": 15},
+                                        }
+                                    }],
+                                }
+                            }]
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={"candidates": [{"content": {"role": "model", "parts": [{"text": "Asisten Web/non-admin hanya bisa baca data."}]}}]},
+                )
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"role": "model", "parts": [{"text": "Jadwal diubah menjadi harian pukul 08:15 WIB."}]}}]},
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    tg_headers = {"X-Telegram-Bot-Api-Secret-Token": TEST_TG_SECRET}
+
+    # 2) Non-admin is blocked from /schedule, /sync_forecast, direct admin tools, and sees only 4 tools + non-admin /help
+    non_admin_help = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 67890}, "text": "/help"}},
+    )
+    assert non_admin_help.status_code == 200
+    assert "/reset" in non_admin_help.json()["data"]["reply"]
+    assert "/sync_forecast" not in non_admin_help.json()["data"]["reply"]
+    assert "/schedule" not in non_admin_help.json()["data"]["reply"]
+
+    admin_help = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 12345}, "text": "/help"}},
+    )
+    assert admin_help.status_code == 200
+    assert "/sync_forecast" in admin_help.json()["data"]["reply"]
+    assert "/schedule weekly" in admin_help.json()["data"]["reply"]
+
+    assert "/sync_forecast" not in build_system_prompt(is_admin=False)
+    assert "/sync_forecast" in build_system_prompt(is_admin=True)
+
+    non_admin_sched = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 67890}, "text": "/schedule off"}},
+    )
+    assert non_admin_sched.status_code == 200
+    assert non_admin_sched.json()["data"]["is_admin"] is False
+    assert "khusus admin" in non_admin_sched.json()["data"]["reply"].lower()
+    assert load_schedule()["enabled"] is True
+
+    assert "akses ditolak" in execute_tool("trigger_forecast_sync", {}, is_admin=False)["error"].lower()
+    assert "akses ditolak" in execute_tool("manage_forecast_schedule", {"action": "get"}, is_admin=False)["error"].lower()
+
+    non_admin_chat = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 67890}, "text": "Cek jadwal"}},
+    )
+    assert non_admin_chat.status_code == 200
+    assert seen_tool_counts[-1] == 4
+
+    # 3) Admin Telegram slash commands: /schedule + /sync_forecast
+    admin_sched = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 12345}, "text": "/schedule weekly rabu 07:30"}},
+    )
+    assert admin_sched.status_code == 200
+    assert admin_sched.json()["data"]["is_admin"] is True
+    assert "Rabu pukul 07:30 WIB" in admin_sched.json()["data"]["reply"]
+    assert load_schedule()["day_of_week"] == "wed"
+
+    # Trigger scheduled tick on Wednesday 07:35 WIB -> executes once & sends Telegram notification to admin 12345 only
+    wed_due = datetime(2026, 12, 16, 7, 35, tzinfo=WIB_TZ)
+    assert run_scheduled_tick(now=wed_due) is True
+    assert run_scheduled_tick(now=wed_due) is False  # same-day deduplication
+    assert load_schedule()["last_status"] == "success"
+    assert sent_tg[-1]["chat_id"] == 12345
+    assert "Terjadwal Otomatis" in sent_tg[-1]["text"]
+
+    # Forward same-day reschedule clears same-day lock so upcoming minute triggers cleanly
+    rescheduled = update_schedule(hour=9, minute=0, now=wed_due)
+    assert rescheduled["last_run_date_wib"] is None
+
+    # Admin manual /sync_forecast command
+    admin_sync = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 12345}, "text": "/sync_forecast 2026-12-15"}},
+    )
+    assert admin_sync.status_code == 200
+    assert "Manual Telegram" in admin_sync.json()["data"]["reply"]
+    assert "Gula Auto" in admin_sync.json()["data"]["reply"]
+
+    # 4) Admin natural chat gets 6 tool declarations & updates schedule via Gemini tool call
+    admin_chat = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 12345}, "text": "Ubah jadwal forecast jadi tiap hari jam 08:15"}},
+    )
+    assert admin_chat.status_code == 200
+    assert seen_tool_counts[-1] == 7
+    assert "manage_forecast_schedule" in admin_chat.json()["data"]["tools_used"]
+    assert load_schedule()["frequency"] == "daily" and load_schedule()["hour"] == 8 and load_schedule()["minute"] == 15
+
+
+def test_telegram_set_my_commands_scopes_public_and_admin(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-token")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "12345,67890")
+    monkeypatch.setenv("TELEGRAM_ADMIN_CHAT_IDS", "12345")
+
+    requests_seen: list[tuple[str, dict]] = []
+    real_client = httpx.Client
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.telegram.org":
+            requests_seen.append((req.url.path, json.loads(req.content)))
+            return httpx.Response(200, json={"ok": True, "result": True})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    out = sync_telegram_commands()
+    assert out == {"synced": True, "default_set": True, "admin_chats_set": 1}
+
+    set_calls = [(p, body) for p, body in requests_seen if p.endswith("/setMyCommands")]
+    del_calls = [(p, body) for p, body in requests_seen if p.endswith("/deleteMyCommands")]
+    assert len(set_calls) == 2 and len(del_calls) == 1
+
+    default_scope = set_calls[0][1]
+    assert default_scope["scope"] == {"type": "default"}
+    assert [c["command"] for c in default_scope["commands"]] == ["start", "help", "reset", "myid"]
+
+    admin_scope = set_calls[1][1]
+    assert admin_scope["scope"] == {"type": "chat", "chat_id": 12345}
+    assert [c["command"] for c in admin_scope["commands"]] == [
+        "start",
+        "help",
+        "reset",
+        "myid",
+        "sync_forecast",
+        "schedule",
+        "adduser",
+        "listusers",
+        "deluser",
+    ]
+
+    assert del_calls[0][1]["scope"] == {"type": "chat", "chat_id": 67890}
+
+
+def test_telegram_supabase_user_management_inline_buttons_and_agent_tool(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-token")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "12345,67890")
+    monkeypatch.setenv("TELEGRAM_ADMIN_CHAT_IDS", "12345")
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_tg_users")
+
+    db_users: dict[str, dict] = {}
+    tg_calls: list[tuple[str, dict]] = []
+    real_client = httpx.Client
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.telegram.org":
+            body = json.loads(req.content) if req.content else {}
+            tg_calls.append((req.url.path, body))
+            return httpx.Response(200, json={"ok": True, "result": True})
+        if req.url.path == "/rest/v1/telegram_users":
+            if req.method == "GET":
+                return httpx.Response(200, json=list(db_users.values()))
+            if req.method == "POST":
+                row = json.loads(req.content)
+                stored = {
+                    "chat_id": str(row["chat_id"]),
+                    "role": row["role"],
+                    "label": row.get("label"),
+                    "added_by": row.get("added_by"),
+                    "created_at": "2026-12-17T23:00:00+07:00",
+                }
+                db_users[stored["chat_id"]] = stored
+                return httpx.Response(201, json=[stored])
+            if req.method == "DELETE":
+                cid = str(req.url.params.get("chat_id", "")).removeprefix("eq.")
+                removed = db_users.pop(cid, None)
+                return httpx.Response(200, json=[removed] if removed else [])
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    tg_headers = {"X-Telegram-Bot-Api-Secret-Token": TEST_TG_SECRET}
+
+    # 1) Non-admin blocked from /adduser, /listusers, /deluser, callbacks, and tool
+    for cmd_text in ("/adduser 555666777 user Kasir", "/listusers", "/deluser 555666777"):
+        res = client.post(
+            "/telegram/webhook",
+            headers=tg_headers,
+            json={"message": {"chat": {"id": 67890}, "text": cmd_text}},
+        )
+        assert res.status_code == 200 and "khusus admin" in res.json()["data"]["reply"].lower()
+    assert "akses ditolak" in execute_tool("manage_telegram_users", {"action": "list"}, is_admin=False)["error"].lower()
+
+    cb_denied = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={
+            "callback_query": {
+                "id": "cb-1",
+                "from": {"id": 67890},
+                "data": "adduser:555666777:admin",
+                "message": {"message_id": 10, "chat": {"id": 67890}},
+            }
+        },
+    )
+    assert cb_denied.status_code == 200 and cb_denied.json()["data"]["authorized"] is False
+
+    # 2) Admin runs /adduser without role -> gets Inline Keyboard asking User vs Admin
+    ask_btn = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 12345}, "text": "/adduser 555666777 Kasir Pagi"}},
+    )
+    assert ask_btn.status_code == 200
+    assert "555666777" in ask_btn.json()["data"]["reply"]
+    last_send = [b for p, b in tg_calls if p.endswith("/sendMessage")][-1]
+    btn_rows = last_send["reply_markup"]["inline_keyboard"]
+    assert btn_rows[0][0]["callback_data"] == "adduser:555666777:user"
+    assert btn_rows[0][1]["callback_data"] == "adduser:555666777:admin"
+
+    # 3) Admin clicks [Jadikan User] button -> persisted to Supabase + label preserved + editMessageText
+    clicked = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={
+            "callback_query": {
+                "id": "cb-2",
+                "from": {"id": 12345},
+                "data": "adduser:555666777:user",
+                "message": {"message_id": 11, "chat": {"id": 12345}},
+            }
+        },
+    )
+    assert clicked.status_code == 200
+    assert "555666777 (Kasir Pagi) terdaftar sebagai user" in clicked.json()["data"]["reply"]
+    assert db_users["555666777"]["role"] == "user"
+    assert any(p.endswith("/answerCallbackQuery") for p, _ in tg_calls)
+    assert any(p.endswith("/editMessageText") for p, _ in tg_calls)
+
+    # 4) DB-added user 555666777 can run /start & /help (without admin commands), rejected on /adduser
+    new_user_help = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 555666777}, "text": "/help"}},
+    )
+    assert new_user_help.status_code == 200
+    assert new_user_help.json()["data"]["authorized"] is True
+    assert new_user_help.json()["data"]["is_admin"] is False
+    assert "/adduser" not in new_user_help.json()["data"]["reply"]
+
+    # 5) Direct /adduser with admin role pushes admin setMyCommands menu to 888999000
+    add_admin = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 12345}, "text": "/adduser 888999000 admin Pak Budi"}},
+    )
+    assert add_admin.status_code == 200 and "terdaftar sebagai admin" in add_admin.json()["data"]["reply"]
+    assert any(
+        p.endswith("/setMyCommands") and b.get("scope") == {"type": "chat", "chat_id": 888999000}
+        for p, b in tg_calls
+    )
+
+    # 6) /listusers + /deluser protections & removal
+    listed = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 12345}, "text": "/listusers"}},
+    )
+    assert listed.status_code == 200 and "555666777" in listed.json()["data"]["reply"]
+    assert "888999000" in listed.json()["data"]["reply"]
+
+    self_del = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 12345}, "text": "/deluser 12345"}},
+    )
+    assert "milik sendiri" in self_del.json()["data"]["reply"].lower()
+
+    del_user = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 12345}, "text": "/deluser 555666777"}},
+    )
+    assert "berhasil dihapus" in del_user.json()["data"]["reply"].lower()
+    assert "555666777" not in db_users
+
+    blocked_after_del = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 555666777}, "text": "/help"}},
+    )
+    assert blocked_after_del.json()["data"]["authorized"] is False
+
+    # 7) Admin natural agent tool requires role confirmation if omitted & avoids false secret guard on chat_id
+    tool_ask_role = execute_tool("manage_telegram_users", {"action": "add", "chat_id": "111222333"}, is_admin=True)
+    assert tool_ask_role["needs_role"] is True
+
+    assert "12345" in guard_model_reply("Daftar admin terdaftar:\n1. 12345 (admin)")
