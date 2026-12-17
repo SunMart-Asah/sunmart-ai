@@ -82,3 +82,25 @@ def telegram_allowed_chat_ids() -> set[str]:
     """Return authorized Telegram chat IDs from TELEGRAM_ALLOWED_CHAT_IDS."""
     raw = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "")
     return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def telegram_admin_chat_ids() -> set[str]:
+    """Return Telegram admin IDs (falls back to TELEGRAM_ALLOWED_CHAT_IDS when unset)."""
+    raw = os.getenv("TELEGRAM_ADMIN_CHAT_IDS", "").strip()
+    if not raw:
+        return telegram_allowed_chat_ids()
+    admins = {part.strip() for part in raw.split(",") if part.strip()}
+    allowed = telegram_allowed_chat_ids()
+    return admins & allowed if allowed else admins
+
+
+def forecast_sync_enabled() -> bool:
+    """Return whether background scheduled forecast sync loop should run."""
+    raw = os.getenv("FORECAST_SYNC_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def forecast_schedule_path() -> Path:
+    """Return JSON file path storing dynamic scheduler state."""
+    raw = os.getenv("FORECAST_SCHEDULE_PATH", "").strip()
+    return Path(raw) if raw else (REPO_ROOT / "artifacts/runtime/forecast_schedule.json")
