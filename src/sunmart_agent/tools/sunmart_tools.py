@@ -6,10 +6,17 @@ from typing import Any
 import httpx
 
 from sunmart_agent.tools.common import MAX_TOOL_ITEMS, STATUS_PRIORITY
-from sunmart_agent.tools.forecast import FORECAST_DECLARATION, get_demand_forecast
+from sunmart_agent.tools.forecast import (
+    FORECAST_DECLARATION,
+    FORECAST_SYNC_DECLARATION,
+    get_demand_forecast,
+    trigger_forecast_sync,
+)
 from sunmart_agent.tools.knowledge import KNOWLEDGE_DECLARATION, search_knowledge
 from sunmart_agent.tools.products import PRODUCTS_DECLARATION, get_products
 from sunmart_agent.tools.restock import RESTOCK_DECLARATION, get_restock_recommendation
+from sunmart_agent.tools.schedule import SCHEDULE_DECLARATION, manage_forecast_schedule
+from sunmart_agent.tools.telegram_users import TELEGRAM_USERS_DECLARATION, manage_telegram_users
 
 TOOL_DECLARATIONS: list[dict[str, Any]] = [
     PRODUCTS_DECLARATION,
@@ -18,14 +25,24 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     KNOWLEDGE_DECLARATION,
 ]
 
+ADMIN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
+    *TOOL_DECLARATIONS,
+    FORECAST_SYNC_DECLARATION,
+    SCHEDULE_DECLARATION,
+    TELEGRAM_USERS_DECLARATION,
+]
+
 
 def execute_tool(
     name: str,
     args: dict[str, Any] | None = None,
     cfg: dict[str, Any] | None = None,
     client: httpx.Client | None = None,
+    is_admin: bool = False,
+    model_bundle: dict[str, Any] | None = None,
+    actor_id: str | None = None,
 ) -> dict[str, Any]:
-    """Dispatch Gemini functionCall name to the matching read-only tool."""
+    """Dispatch Gemini functionCall name to read-only or admin-authorized tools."""
     params = args or {}
     if name == "get_products":
         return get_products(
@@ -68,10 +85,42 @@ def execute_tool(
             top_k=params.get("top_k", 4),
             client=client,
         )
+    if name == "trigger_forecast_sync":
+        if not is_admin:
+            return {"error": "Akses ditolak: hanya admin Telegram terdaftar yang dapat menjalankan forecast."}
+        return trigger_forecast_sync(
+            as_of_date=params.get("as_of_date"),
+            cfg=cfg,
+            model_bundle=model_bundle,
+            client=client,
+        )
+    if name == "manage_forecast_schedule":
+        if not is_admin:
+            return {"error": "Akses ditolak: hanya admin Telegram terdaftar yang dapat mengelola jadwal forecast."}
+        return manage_forecast_schedule(
+            action=str(params.get("action", "get")),
+            enabled=params.get("enabled"),
+            frequency=params.get("frequency"),
+            day_of_week=params.get("day_of_week"),
+            hour=params.get("hour"),
+            minute=params.get("minute"),
+        )
+    if name == "manage_telegram_users":
+        if not is_admin:
+            return {"error": "Akses ditolak: hanya admin Telegram terdaftar yang dapat mengelola user Telegram."}
+        return manage_telegram_users(
+            action=str(params.get("action", "list")),
+            chat_id=params.get("chat_id"),
+            role=params.get("role"),
+            label=params.get("label"),
+            actor_chat_id=actor_id,
+            client=client,
+        )
     return {"error": f"Tool tidak dikenal: {name}"}
 
 
 __all__ = [
+    "ADMIN_TOOL_DECLARATIONS",
     "MAX_TOOL_ITEMS",
     "STATUS_PRIORITY",
     "TOOL_DECLARATIONS",
@@ -79,5 +128,8 @@ __all__ = [
     "get_demand_forecast",
     "get_products",
     "get_restock_recommendation",
+    "manage_forecast_schedule",
+    "manage_telegram_users",
     "search_knowledge",
+    "trigger_forecast_sync",
 ]

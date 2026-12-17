@@ -7,8 +7,8 @@ import httpx
 from google.genai import types
 
 from sunmart_agent.llm.gemini import LLMServiceError, chat_with_tools
-from sunmart_agent.prompts.system import SYSTEM_PROMPT, build_fallback_reply, guard_model_reply
-from sunmart_agent.tools.sunmart_tools import TOOL_DECLARATIONS, execute_tool
+from sunmart_agent.prompts.system import build_system_prompt, build_fallback_reply, guard_model_reply
+from sunmart_agent.tools.sunmart_tools import ADMIN_TOOL_DECLARATIONS, TOOL_DECLARATIONS, execute_tool
 
 MAX_TOOL_ITERATIONS = 5
 MAX_HISTORY_TURNS = 10
@@ -30,8 +30,11 @@ def ask_agent(
     history: list[dict[str, str]] | None = None,
     cfg: dict[str, Any] | None = None,
     client: httpx.Client | None = None,
+    is_admin: bool = False,
+    model_bundle: dict[str, Any] | None = None,
+    actor_id: str | None = None,
 ) -> dict[str, Any]:
-    """Run Gemini function-calling loop (max 3 iterations) with safe fallback on failure."""
+    """Run Gemini function-calling loop (max 5 iterations) with safe fallback on failure."""
     cleaned = message.strip()
     if not cleaned:
         return {
@@ -42,13 +45,15 @@ def ask_agent(
 
     contents = _build_contents(cleaned, history)
     tools_used: list[str] = []
+    declarations = ADMIN_TOOL_DECLARATIONS if is_admin else TOOL_DECLARATIONS
+    system_prompt = build_system_prompt(is_admin=is_admin)
 
     try:
         for _ in range(MAX_TOOL_ITERATIONS):
             res = chat_with_tools(
-                system_prompt=SYSTEM_PROMPT,
+                system_prompt=system_prompt,
                 contents=contents,
-                tool_declarations=TOOL_DECLARATIONS,
+                tool_declarations=declarations,
                 client=client,
             )
             tool_calls = res["tool_calls"]
@@ -66,15 +71,23 @@ def ask_agent(
                 name = call["name"]
                 if name not in tools_used:
                     tools_used.append(name)
-                output = execute_tool(name, call.get("args"), cfg=cfg, client=client)
+                output = execute_tool(
+                    name,
+                    call.get("args"),
+                    cfg=cfg,
+                    client=client,
+                    is_admin=is_admin,
+                    model_bundle=model_bundle,
+                    actor_id=actor_id,
+                )
                 fn_parts.append(types.Part.from_function_response(name=name, response={"result": output}))
             contents.append(types.Content(role="user", parts=fn_parts))
 
         # Max iterations reached without final text: force final synthesis while keeping tool schemas valid
         final = chat_with_tools(
-            system_prompt=SYSTEM_PROMPT,
+            system_prompt=system_prompt,
             contents=contents,
-            tool_declarations=TOOL_DECLARATIONS,
+            tool_declarations=declarations,
             client=client,
             allow_tool_calls=False,
         )
