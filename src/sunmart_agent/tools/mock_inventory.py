@@ -115,3 +115,25 @@ def synthetic_stock_for_sku(sku_id: str, forecast_7d: float | None, idx: int) ->
 
 def default_mock_origin() -> date:
     return date(2026, 12, 1)
+
+
+def build_mock_restock_inputs(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build restock input payloads using synthetic stocks when backend API is unconfigured."""
+    inputs: list[dict[str, Any]] = []
+    for idx, c in enumerate(candidates):
+        sku = str(c["sku_id"])
+        cur_stock, reliability = synthetic_stock_for_sku(sku, c.get("forecast_7d"), idx)
+        inputs.append({
+            "sku_id": sku,
+            "item_name": c.get("item_name"),
+            "category": c.get("category"),
+            "tier": c["tier"],
+            "demand_class": c.get("demand_class"),
+            "forecast_7d": c.get("forecast_7d"),
+            "qty_56": c.get("qty_56"),
+            "max_weekly_qty_8w": c.get("max_weekly_qty_8w"),
+            "status": c.get("status"),
+            "current_stock": cur_stock,
+            "stock_reliability": reliability,
+        })
+    return inputs

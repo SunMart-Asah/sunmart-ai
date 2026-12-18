@@ -13,7 +13,7 @@ from sunmart_agent.tools.common import (
     parse_optional_date,
 )
 from sunmart_agent.tools.forecast import load_forecast_candidates
-from sunmart_agent.tools.mock_inventory import synthetic_stock_for_sku
+from sunmart_agent.tools.mock_inventory import build_mock_restock_inputs
 from sunmart_api.schemas.restock import RestockParams
 from sunmart_api.services.forecast import load_config
 from sunmart_api.services.restock import (
@@ -117,23 +117,7 @@ def get_restock_recommendation(
     is_mock_stock = not bool(base_url)
     candidate_by_sku = {str(c["sku_id"]): c for c in candidates}
     if is_mock_stock:
-        restock_inputs = []
-        for idx, c in enumerate(candidates):
-            sku = str(c["sku_id"])
-            cur_stock, reliability = synthetic_stock_for_sku(sku, c.get("forecast_7d"), idx)
-            restock_inputs.append({
-                "sku_id": sku,
-                "item_name": c.get("item_name"),
-                "category": c.get("category"),
-                "tier": c["tier"],
-                "demand_class": c.get("demand_class"),
-                "forecast_7d": c.get("forecast_7d"),
-                "qty_56": c.get("qty_56"),
-                "max_weekly_qty_8w": c.get("max_weekly_qty_8w"),
-                "status": c.get("status"),
-                "current_stock": cur_stock,
-                "stock_reliability": reliability,
-            })
+        restock_inputs = build_mock_restock_inputs(candidates)
     else:
         try:
             products = fetch_all_products(client=client)
