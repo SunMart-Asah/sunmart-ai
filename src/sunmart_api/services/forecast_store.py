@@ -176,3 +176,39 @@ def fetch_forecasts(
     finally:
         if owns_client:
             http.close()
+
+
+def fetch_all_forecast_items(
+    origin_date: date | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Paginate through all forecast items (Tier A, B, C) for an origin_date."""
+    page_size = 1000
+    offset = 0
+    all_items: list[dict[str, Any]] = []
+    resolved_origin: date | None = origin_date
+    model_version: str | None = None
+
+    while True:
+        res = fetch_forecasts(
+            origin_date=resolved_origin,
+            limit=page_size,
+            offset=offset,
+            client=client,
+        )
+        if res.get("origin_date") and resolved_origin is None:
+            resolved_origin = date.fromisoformat(str(res["origin_date"]))
+        if model_version is None and res.get("model_version"):
+            model_version = res["model_version"]
+        batch = res.get("items") or []
+        all_items.extend(batch)
+        total = int(res.get("total") or 0)
+        if not batch or len(all_items) >= total or len(batch) < page_size:
+            break
+        offset += page_size
+
+    return {
+        "origin_date": resolved_origin,
+        "model_version": model_version,
+        "items": all_items,
+    }
