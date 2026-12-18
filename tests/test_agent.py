@@ -439,7 +439,7 @@ def test_max_tool_iterations_5_uses_none_mode_for_final_reply(monkeypatch: pytes
     out = ask_agent("Cek beberapa kali")
     assert len(seen_bodies) == 6
     assert seen_bodies[-1]["toolConfig"]["functionCallingConfig"]["mode"] == "NONE"
-    assert len(seen_bodies[-1]["tools"][0]["functionDeclarations"]) == 4
+    assert len(seen_bodies[-1]["tools"][0]["functionDeclarations"]) == 5
     assert out["fallback_used"] is False
     assert out["reply"] == "Ringkasan setelah 5 iterasi."
 
@@ -634,7 +634,7 @@ def test_scheduler_persistence_due_window_and_admin_telegram_controls(
             contents = payload["contents"]
             if contents[-1]["role"] == "user" and "text" in contents[-1]["parts"][0]:
                 # Admin asked in natural chat: trigger schedule update
-                if len(decls) == 7:
+                if len(decls) == 8:
                     return httpx.Response(
                         200,
                         json={
@@ -706,7 +706,7 @@ def test_scheduler_persistence_due_window_and_admin_telegram_controls(
         json={"message": {"chat": {"id": 67890}, "text": "Cek jadwal"}},
     )
     assert non_admin_chat.status_code == 200
-    assert seen_tool_counts[-1] == 4
+    assert seen_tool_counts[-1] == 5
 
     # 3) Admin Telegram slash commands: /schedule + /sync_forecast
     admin_sched = client.post(
@@ -748,7 +748,7 @@ def test_scheduler_persistence_due_window_and_admin_telegram_controls(
         json={"message": {"chat": {"id": 12345}, "text": "Ubah jadwal forecast jadi tiap hari jam 08:15"}},
     )
     assert admin_chat.status_code == 200
-    assert seen_tool_counts[-1] == 7
+    assert seen_tool_counts[-1] == 8
     assert "manage_forecast_schedule" in admin_chat.json()["data"]["tools_used"]
     assert load_schedule()["frequency"] == "daily" and load_schedule()["hour"] == 8 and load_schedule()["minute"] == 15
 
@@ -777,13 +777,14 @@ def test_telegram_set_my_commands_scopes_public_and_admin(monkeypatch: pytest.Mo
 
     default_scope = set_calls[0][1]
     assert default_scope["scope"] == {"type": "default"}
-    assert [c["command"] for c in default_scope["commands"]] == ["start", "help", "reset", "myid"]
+    assert [c["command"] for c in default_scope["commands"]] == ["start", "help", "export", "reset", "myid"]
 
     admin_scope = set_calls[1][1]
     assert admin_scope["scope"] == {"type": "chat", "chat_id": 12345}
     assert [c["command"] for c in admin_scope["commands"]] == [
         "start",
         "help",
+        "export",
         "reset",
         "myid",
         "sync_forecast",
@@ -953,3 +954,64 @@ def test_telegram_supabase_user_management_inline_buttons_and_agent_tool(
     assert tool_ask_role["needs_role"] is True
 
     assert "12345" in guard_model_reply("Daftar admin terdaftar:\n1. 12345 (admin)")
+
+
+def test_telegram_export_command_and_agent_tool_web_vs_telegram(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import io
+    from openpyxl import load_workbook
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-token")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "67890")
+
+    uploads: list[dict] = []
+    real_client = httpx.Client
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.telegram.org" and req.url.path.endswith("/sendDocument"):
+            uploads.append({
+                "content_type": req.headers.get("content-type", ""),
+                "body_bytes": req.content,
+            })
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 99}})
+        if req.url.host == "api.telegram.org":
+            return httpx.Response(200, json={"ok": True, "result": True})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    tg_headers = {"X-Telegram-Bot-Api-Secret-Token": TEST_TG_SECRET}
+
+    # Regular authorized user can invoke `/export prioritas` -> sends 2-sheet .xlsx via sendDocument
+    res = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"message": {"chat": {"id": 67890}, "text": "/export prioritas"}},
+    )
+    assert res.status_code == 200
+    assert "Laporan Excel Sun Mart" in res.json()["data"]["reply"]
+    assert len(uploads) == 1
+    assert "multipart/form-data" in uploads[0]["content_type"]
+    assert b"sunmart_restock_2026-12-01.xlsx" in uploads[0]["body_bytes"]
+
+    # Web channel tool call returns endpoint metadata without calling sendDocument
+    web_out = execute_tool("export_restock_excel", {"status_filter": "semua"}, channel="web", actor_id="user-1")
+    assert web_out["sent_to_telegram"] is False
+    assert web_out["download_endpoint"] == "/restock/export"
+    assert web_out["forecast_rows"] == 20
+    assert len(uploads) == 1
+
+    # Telegram channel tool call uploads document directly to actor_id
+    tg_out = execute_tool("export_restock_excel", {"status_filter": "semua"}, channel="telegram", actor_id="67890")
+    assert tg_out["sent_to_telegram"] is True
+    assert len(uploads) == 2
+
+    # Sanity-check raw workbook generator via direct service call
+    from sunmart_api.services.excel_export import generate_restock_export
+
+    raw_export = generate_restock_export()
+    wb = load_workbook(io.BytesIO(raw_export["content"]))
+    assert wb.sheetnames == ["Restock Prioritas", "Forecast 7 Hari"]
+    assert wb["Restock Prioritas"].max_row == raw_export["restock_rows"] + 1
+    assert wb["Forecast 7 Hari"].max_row == raw_export["forecast_rows"] + 1

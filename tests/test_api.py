@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from sunmart_agent.tools.backend_client import clear_products_cache
 from sunmart_api.main import app
 from sunmart_api.services import forecast_store
 from sunmart_api.services.telegram_user_store import clear_telegram_users_cache
@@ -28,10 +29,12 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
     monkeypatch.delenv("TELEGRAM_ADMIN_CHAT_IDS", raising=False)
+    clear_products_cache()
     clear_telegram_users_cache()
     with TestClient(app) as tc:
         tc.headers.update({"X-API-Key": TEST_API_KEY})
         yield tc
+    clear_products_cache()
     clear_telegram_users_cache()
 
 
@@ -617,3 +620,63 @@ def test_telegram_users_rest_api_endpoints(client: TestClient, monkeypatch: pyte
     deleted = _unwrap_ok(client.delete("/telegram/users/555666777"))
     assert deleted == {"chat_id": "555666777", "deleted": True}
     _assert_err(client.delete("/telegram/users/555666777"), 404)
+
+
+def test_restock_export_excel_endpoint_sheets_and_filter(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    import io
+    from openpyxl import load_workbook
+
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_export")
+    monkeypatch.setenv("BACKEND_API_BASE_URL", "https://sun-mart-capstone.vercel.app/api")
+
+    real_client = httpx.Client
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "sun-mart-capstone.vercel.app" and req.url.path == "/api/ml/products":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"product_id": 1, "sku": "SKU-A1", "barcode": "", "name": "Beras Kritis", "category": "Sembako", "price": "60000", "current_stock": 2.0, "min_stock": 10.0},
+                        {"product_id": 2, "sku": "SKU-A2", "barcode": "", "name": "Gula Aman", "category": "Sembako", "price": "15000", "current_stock": 500.0, "min_stock": 10.0},
+                    ],
+                    "total": 2,
+                },
+            )
+        if req.url.path == "/rest/v1/forecasts":
+            return httpx.Response(200, json=[{"id": 12, "origin_date": "2026-12-17", "horizon_days": 7, "model_version": "xgboost_tweedie_v1"}])
+        if req.url.path == "/rest/v1/forecast_items":
+            rows = [
+                {"sku_id": "SKU-A1", "item_name": "Beras Kritis", "category": "Sembako", "tier": "A", "demand_class": "smooth", "status": "ok", "forecast_7d": 70.0, "sold_days_56": 50, "qty_56": 450.0, "max_weekly_qty_8w": 80.0, "last_sale_date": "2026-12-16"},
+                {"sku_id": "SKU-A2", "item_name": "Gula Aman", "category": "Sembako", "tier": "A", "demand_class": "smooth", "status": "ok", "forecast_7d": 35.0, "sold_days_56": 45, "qty_56": 220.0, "max_weekly_qty_8w": 45.0, "last_sale_date": "2026-12-16"},
+                {"sku_id": "SKU-C1", "item_name": "Barang Jarang", "category": "Lain", "tier": "C", "demand_class": "intermittent", "status": "riwayat_kurang", "forecast_7d": None, "sold_days_56": 0, "qty_56": 0.0, "max_weekly_qty_8w": 0.0, "last_sale_date": None},
+            ]
+            return httpx.Response(200, json=rows, headers={"content-range": "0-2/3"})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+
+    res_all = client.get("/restock/export")
+    assert res_all.status_code == 200
+    assert res_all.headers["content-type"] == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert "sunmart_restock_2026-12-17.xlsx" in res_all.headers["content-disposition"]
+
+    wb_all = load_workbook(io.BytesIO(res_all.content))
+    assert wb_all.sheetnames == ["Restock Prioritas", "Forecast 7 Hari"]
+    ws_r = wb_all["Restock Prioritas"]
+    ws_f = wb_all["Forecast 7 Hari"]
+    assert ws_r.freeze_panes == "A2"
+    # Sheet 1 has Tier A/B sorted (SKU-A1 Kritis first, SKU-A2 Aman second); Sheet 2 has all 3 including Tier C
+    assert ws_r.max_row == 3
+    assert ws_r.cell(row=2, column=2).value == "SKU-A1" and ws_r.cell(row=2, column=7).value == "Kritis"
+    assert ws_r.cell(row=3, column=2).value == "SKU-A2" and ws_r.cell(row=3, column=7).value == "Aman"
+    assert ws_r.cell(row=3, column=8).value == 500.0
+    assert ws_f.max_row == 4
+    assert ws_f.cell(row=4, column=2).value == "SKU-C1" and ws_f.cell(row=4, column=5).value == "C"
+
+    res_prio = client.get("/restock/export", params={"status_filter": "prioritas"})
+    assert res_prio.status_code == 200
+    wb_prio = load_workbook(io.BytesIO(res_prio.content))
+    assert wb_prio["Restock Prioritas"].max_row == 2
+    assert wb_prio["Forecast 7 Hari"].max_row == 4
