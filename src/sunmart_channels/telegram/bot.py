@@ -10,12 +10,14 @@ import httpx
 from dotenv import load_dotenv
 
 from sunmart_agent.orchestrator import ask_agent
+from sunmart_agent.tools.export import format_export_caption
 from sunmart_api.config import REPO_ROOT, load_yaml_config, telegram_bot_token
 from sunmart_api.services.chat_store import (
     clear_chat_history,
     fetch_chat_history,
     save_chat_exchange,
 )
+from sunmart_api.services.excel_export import generate_restock_export
 from sunmart_api.services.forecast_sync import format_sync_summary_text, sync_and_run_forecast
 from sunmart_api.services.scheduler import (
     format_schedule_text,
@@ -41,6 +43,7 @@ _PENDING_USER_LABELS: dict[tuple[str, str], tuple[float, str]] = {}
 PUBLIC_BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "start", "description": "Mulai dan cek ringkasan asisten Sun Mart"},
     {"command": "help", "description": "Panduan perintah dan contoh pertanyaan"},
+    {"command": "export", "description": "Unduh laporan Excel (.xlsx) restock & forecast"},
     {"command": "reset", "description": "Mulai obrolan baru dan hapus riwayat chat"},
     {"command": "myid", "description": "Cek chat ID Telegram kamu"},
 ]
@@ -349,6 +352,40 @@ def send_telegram_message(
             http.close()
 
 
+def send_telegram_document(
+    chat_id: int | str,
+    filename: str,
+    file_bytes: bytes,
+    caption: str | None = None,
+    client: httpx.Client | None = None,
+) -> bool:
+    """Upload a `.xlsx` (or binary document) directly into a Telegram chat via `sendDocument`."""
+    token = telegram_bot_token()
+    if not token:
+        return False
+
+    data: dict[str, Any] = {"chat_id": str(_tg_chat_target(chat_id))}
+    if caption:
+        data["caption"] = caption[:1000]
+    files = {
+        "document": (
+            filename,
+            file_bytes,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    }
+
+    owns_client = client is None
+    http = client or httpx.Client(timeout=30.0)
+    try:
+        resp = http.post(f"{TELEGRAM_API_BASE}/bot{token}/sendDocument", data=data, files=files)
+        resp.raise_for_status()
+        return True
+    finally:
+        if owns_client:
+            http.close()
+
+
 def _answer_callback_query(
     callback_query_id: str,
     text: str | None = None,
@@ -454,6 +491,7 @@ def build_telegram_help_text(is_admin: bool = False) -> str:
         "",
         "Perintah Umum:",
         "- /help : Tampilkan panduan perintah dan contoh pertanyaan",
+        "- /export [prioritas] [YYYY-MM-DD] : Unduh file Excel (.xlsx) 2 sheet",
         "- /reset : Mulai obrolan baru (hapus riwayat chat)",
         "- /myid : Cek ID Telegram kamu",
         "",
@@ -550,6 +588,34 @@ def handle_telegram_update(
             send_telegram_message(chat_id, reply, client=client)
         return {"handled": True, "authorized": True, "is_admin": is_admin, "chat_id": chat_id, "reply": reply}
 
+    if cmd == "/export":
+        status_filter = "semua"
+        target_origin: date | None = None
+        for arg in tokens[1:]:
+            low = arg.strip().lower()
+            if low in {"semua", "prioritas"}:
+                status_filter = low
+                continue
+            try:
+                target_origin = date.fromisoformat(arg.strip())
+            except ValueError:
+                err_txt = "Format /export tidak valid. Contoh: /export | /export prioritas | /export 2026-12-17"
+                if send_reply:
+                    send_telegram_message(chat_id, err_txt, client=client)
+                return {"handled": True, "authorized": True, "is_admin": is_admin, "chat_id": chat_id, "reply": err_txt}
+
+        try:
+            out = generate_restock_export(origin_date=target_origin, status_filter=status_filter, cfg=cfg, client=client)
+            caption = format_export_caption(out)
+            if send_reply:
+                send_telegram_document(chat_id, out["filename"], out["content"], caption=caption, client=client)
+            reply = caption
+        except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+            reply = f"Gagal membuat/mengirim file Excel: {exc}"
+            if send_reply:
+                send_telegram_message(chat_id, reply, client=client)
+        return {"handled": True, "authorized": True, "is_admin": is_admin, "chat_id": chat_id, "reply": reply}
+
     if cmd in {"/sync_forecast", "/schedule", "/adduser", "/listusers", "/deluser"}:
         reply_markup: dict[str, Any] | None = None
         if not is_admin:
@@ -584,6 +650,7 @@ def handle_telegram_update(
         is_admin=is_admin,
         model_bundle=model_bundle,
         actor_id=chat_id,
+        channel="telegram",
     )
     reply = truncate_telegram_text(agent_res["reply"])
 
