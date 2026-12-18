@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from sunmart_agent.tools.common import MAX_TOOL_ITEMS, STATUS_PRIORITY
+from sunmart_agent.tools.export import EXPORT_DECLARATION, export_restock_excel
 from sunmart_agent.tools.forecast import (
     FORECAST_DECLARATION,
     FORECAST_SYNC_DECLARATION,
@@ -23,6 +24,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     FORECAST_DECLARATION,
     RESTOCK_DECLARATION,
     KNOWLEDGE_DECLARATION,
+    EXPORT_DECLARATION,
 ]
 
 ADMIN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
@@ -41,6 +43,7 @@ def execute_tool(
     is_admin: bool = False,
     model_bundle: dict[str, Any] | None = None,
     actor_id: str | None = None,
+    channel: str = "web",
 ) -> dict[str, Any]:
     """Dispatch Gemini functionCall name to read-only or admin-authorized tools."""
     params = args or {}
@@ -85,6 +88,15 @@ def execute_tool(
             top_k=params.get("top_k", 4),
             client=client,
         )
+    if name == "export_restock_excel":
+        return export_restock_excel(
+            origin_date=params.get("origin_date"),
+            status_filter=str(params.get("status_filter", "semua")),
+            channel=channel,
+            actor_id=actor_id,
+            cfg=cfg,
+            client=client,
+        )
     if name == "trigger_forecast_sync":
         if not is_admin:
             return {"error": "Akses ditolak: hanya admin Telegram terdaftar yang dapat menjalankan forecast."}
@@ -125,6 +137,7 @@ __all__ = [
     "STATUS_PRIORITY",
     "TOOL_DECLARATIONS",
     "execute_tool",
+    "export_restock_excel",
     "get_demand_forecast",
     "get_products",
     "get_restock_recommendation",

@@ -33,6 +33,7 @@ def ask_agent(
     is_admin: bool = False,
     model_bundle: dict[str, Any] | None = None,
     actor_id: str | None = None,
+    channel: str = "web",
 ) -> dict[str, Any]:
     """Run Gemini function-calling loop (max 5 iterations) with safe fallback on failure."""
     cleaned = message.strip()
@@ -79,6 +80,7 @@ def ask_agent(
                     is_admin=is_admin,
                     model_bundle=model_bundle,
                     actor_id=actor_id,
+                    channel=channel,
                 )
                 fn_parts.append(types.Part.from_function_response(name=name, response={"result": output}))
             contents.append(types.Content(role="user", parts=fn_parts))
