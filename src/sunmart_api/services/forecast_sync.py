@@ -219,7 +219,7 @@ def sync_and_run_forecast(
             restock_counts = summarize_restock_counts([])
             top_critical = []
 
-        return {
+        summary: dict[str, Any] = {
             "as_of_date": str(target_as_of),
             "origin_date": str(fc_result["origin_date"]),
             "model_version": fc_result["model_version"],
@@ -235,6 +235,20 @@ def sync_and_run_forecast(
     finally:
         _SYNC_LOCK.release()
 
+    # Trigger FS backend restock sync AFTER forecast commit and lock release so callbacks
+    # (`GET /forecast`, `POST /restock`) never deadlock, for both manual and scheduled syncs.
+    if summary["saved_to_store"]:
+        try:
+            summary["backend_restock_sync"] = trigger_sunmart_restock_sync(
+                origin_date=summary["origin_date"],
+                client=client,
+            )
+        except Exception as exc:
+            logger.error("Error tak terduga saat memicu sinkronisasi restock SunMart: %s", exc)
+            summary["backend_restock_sync"] = {"success": False, "error": str(exc)}
+
+    return summary
+
 
 def format_sync_summary_text(summary: dict[str, Any], trigger_label: str = "Manual") -> str:
     """Format forecast sync outcome into concise plain Indonesian text for Telegram admins."""
@@ -245,6 +259,17 @@ def format_sync_summary_text(summary: dict[str, Any], trigger_label: str = "Manu
         f"Sinkronisasi Forecast ({trigger_label}) selesai.",
         f"- Periode penjualan hingga: {summary['as_of_date']} | Origin forecast: {summary['origin_date']}",
         f"- Penyimpanan: {saved_txt}",
+    ]
+    bs = summary.get("backend_restock_sync")
+    if isinstance(bs, dict):
+        if bs.get("success"):
+            done_txt = f"{bs.get('done')}/{bs.get('total')} item, " if bs.get("total") is not None else ""
+            lines.append(f"- Sinkronisasi backend SunMart: Berhasil ({done_txt}{bs.get('pages', 0)} halaman)")
+        elif bs.get("skipped"):
+            lines.append("- Sinkronisasi backend SunMart: Dilewati (URL backend belum diisi)")
+        else:
+            lines.append(f"- Sinkronisasi backend SunMart: Gagal ({bs.get('error') or 'cek log server'})")
+    lines.extend([
         f"- Total SKU: {summary['total_skus']} (Tier A: {tc['A']}, B: {tc['B']}, C: {tc['C']})",
         f"- Baris penjualan ditarik: {summary['sales_rows_fetched']} ({summary['sales_rows_used']} baris harian aktif)",
         (
@@ -252,7 +277,7 @@ def format_sync_summary_text(summary: dict[str, Any], trigger_label: str = "Manu
             f"Kritis {rc['kritis']}, Segera restock {rc['segera_restock']}, "
             f"Cek manual {rc['cek_manual']}, Aman {rc['aman']}, Perlu opname {rc['perlu_opname']}"
         ),
-    ]
+    ])
     top = summary.get("top_critical") or []
     if top:
         lines.append("")

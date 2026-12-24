@@ -825,13 +825,12 @@ def test_trigger_sunmart_restock_sync_pagination_504_retry_and_errors(
 
 
 def test_scheduled_monday_tick_calls_restock_sync_after_locks_released(
+    client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
 ):
     from datetime import datetime
     from sunmart_api.services import forecast_sync, scheduler
 
-    monkeypatch.setenv("FORECAST_SCHEDULE_PATH", str(tmp_path / "forecast_schedule.json"))
     monkeypatch.setenv("BACKEND_API_BASE_URL", "https://sun-mart-capstone.vercel.app/api")
     monkeypatch.setenv("BACKEND_SERVICE_TOKEN", "fs-sched-key")
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
@@ -898,7 +897,14 @@ def test_scheduled_monday_tick_calls_restock_sync_after_locks_released(
     assert state["last_error"] is None
     assert notifications and "Terjadwal Otomatis" in notifications[-1]
 
-    # 2) Forecast fails -> /api/restock/ai/sync must NOT be called
+    # 2) Manual POST /forecast/sync also triggers /api/restock/ai/sync after lock release
+    backend_sync_calls.clear()
+    fail_restock_sync = False
+    manual_res = _unwrap_ok(client.post("/forecast/sync", json={"as_of_date": "2026-12-20"}))
+    assert manual_res["saved_to_store"] is True
+    assert backend_sync_calls == [{"offset": 0, "limit": 1000, "origin_date": "2026-12-21"}]
+
+    # 3) Forecast fails -> /api/restock/ai/sync must NOT be called
     backend_sync_calls.clear()
     fail_ml_sales = True
     fail_restock_sync = False

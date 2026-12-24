@@ -18,7 +18,6 @@ from sunmart_api.services.forecast_sync import (
     format_sync_summary_text,
     now_wib,
     sync_and_run_forecast,
-    trigger_sunmart_restock_sync,
 )
 
 SCHEDULE_GRACE_MINUTES = 15
@@ -323,12 +322,6 @@ def run_scheduled_tick(
         cur["last_error"] = None
         cur["last_run_at"] = now_wib().isoformat()
         _save_unlocked(cur)
-
-    # Run after forecast persistence and lock release so backend callbacks (`GET /forecast`, `POST /restock`) cannot deadlock.
-    try:
-        trigger_sunmart_restock_sync(origin_date=summary.get("origin_date"), client=client)
-    except Exception as exc:
-        logger.error("Error tak terduga saat memicu sinkronisasi restock SunMart: %s", exc)
 
     try:
         notify(format_sync_summary_text(summary, trigger_label="Terjadwal Otomatis"))
