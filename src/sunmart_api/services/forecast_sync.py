@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone, tzinfo
+import logging
 import threading
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -22,6 +23,12 @@ from sunmart_api.services.restock import (
 
 SALES_PAGE_SIZE = 10000
 MAX_SALES_PAGES = 200
+RESTOCK_SYNC_DEFAULT_LIMIT = 1000
+RESTOCK_SYNC_MIN_LIMIT_RETRY = 50
+RESTOCK_SYNC_TIMEOUT_SECONDS = 120.0
+RESTOCK_SYNC_MAX_PAGES = 500
+
+logger = logging.getLogger(__name__)
 
 try:
     WIB_TZ: tzinfo = ZoneInfo("Asia/Jakarta")
@@ -257,3 +264,154 @@ def format_sync_summary_text(summary: dict[str, Any], trigger_label: str = "Manu
                 f"Stok: {it['current_stock']:g} unit | Saran beli: {it['suggested_order']} unit"
             )
     return "\n".join(lines)
+
+
+def _backend_restock_sync_url(base_url: str) -> str:
+    """Resolve `BACKEND_API_BASE_URL` to `POST .../api/restock/ai/sync` without doubling `/api`."""
+    clean = base_url.strip().rstrip("/")
+    if clean.endswith("/api"):
+        return f"{clean}/restock/ai/sync"
+    return f"{clean}/api/restock/ai/sync"
+
+
+def trigger_sunmart_restock_sync(
+    origin_date: date | str | None = None,
+    client: httpx.Client | None = None,
+    timeout_seconds: float = RESTOCK_SYNC_TIMEOUT_SECONDS,
+    limit: int = RESTOCK_SYNC_DEFAULT_LIMIT,
+) -> dict[str, Any]:
+    """Paginate `POST {backend}/api/restock/ai/sync` after forecast commit so FS updates `ai_restock`."""
+    base_url, token = backend_settings()
+    if not base_url:
+        msg = "BACKEND_API_BASE_URL belum dikonfigurasi; melewati sinkronisasi restock ke backend SunMart."
+        logger.warning("%s", msg)
+        return {"success": False, "skipped": True, "pages": 0, "error": msg}
+
+    url = _backend_restock_sync_url(base_url)
+    headers = {"Content-Type": "application/json", **backend_headers(token)}
+
+    origin_str: str | None = None
+    if isinstance(origin_date, datetime):
+        origin_str = origin_date.date().isoformat()
+    elif isinstance(origin_date, date):
+        origin_str = origin_date.isoformat()
+    elif isinstance(origin_date, str) and origin_date.strip():
+        origin_str = origin_date.strip()[:10]
+
+    offset = 0
+    page_limit = min(max(1, int(limit)), RESTOCK_SYNC_DEFAULT_LIMIT)
+    pages_completed = 0
+    last_done: int | None = None
+    total_items: int | None = None
+
+    owns_client = client is None
+    http = client or httpx.Client(timeout=timeout_seconds)
+    try:
+        for _ in range(RESTOCK_SYNC_MAX_PAGES):
+            payload: dict[str, Any] = {"offset": offset, "limit": page_limit}
+            if offset == 0 and origin_str:
+                payload["origin_date"] = origin_str
+
+            resp = http.post(url, headers=headers, json=payload, timeout=timeout_seconds)
+            if resp.status_code == 504 and page_limit > RESTOCK_SYNC_MIN_LIMIT_RETRY:
+                next_limit = page_limit // 2
+                logger.warning(
+                    "HTTP 504 saat sinkronisasi restock SunMart (offset=%s, limit=%s); "
+                    "mengulang offset yang sama dengan limit=%s.",
+                    offset,
+                    page_limit,
+                    next_limit,
+                )
+                page_limit = next_limit
+                continue
+
+            resp.raise_for_status()
+            raw_json = resp.json()
+            if not isinstance(raw_json, dict):
+                raise ValueError(
+                    f"Format response /api/restock/ai/sync tidak valid: {type(raw_json).__name__}"
+                )
+
+            page_data = (
+                raw_json["data"]
+                if isinstance(raw_json.get("data"), dict) and "next_offset" not in raw_json
+                else raw_json
+            )
+            next_offset = page_data.get("next_offset")
+            done = page_data.get("done")
+            total = page_data.get("total")
+            if done is not None:
+                last_done = done
+            if total is not None:
+                total_items = total
+            pages_completed += 1
+
+            logger.info(
+                "Sinkronisasi restock SunMart halaman %s: offset=%s done=%s total=%s next_offset=%s (limit=%s)",
+                pages_completed,
+                offset,
+                done,
+                total,
+                next_offset,
+                page_limit,
+            )
+
+            if next_offset is None:
+                logger.info(
+                    "Sinkronisasi restock SunMart selesai: pages=%s done=%s total=%s origin_date=%s",
+                    pages_completed,
+                    last_done,
+                    total_items,
+                    origin_str or "-",
+                )
+                return {
+                    "success": True,
+                    "pages": pages_completed,
+                    "done": last_done,
+                    "total": total_items,
+                    "last_offset": offset,
+                    "final_limit": page_limit,
+                    "origin_date": origin_str,
+                }
+
+            parsed_next = int(next_offset)
+            if parsed_next <= offset:
+                raise ValueError(f"next_offset tidak maju ({parsed_next} <= {offset})")
+            offset = parsed_next
+
+        raise RuntimeError(f"Paginasi /api/restock/ai/sync melebihi batas {RESTOCK_SYNC_MAX_PAGES} iterasi")
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text.strip()[:200] if exc.response is not None else ""
+        suffix = f": {detail}" if detail else ""
+        err_msg = (
+            f"HTTP {exc.response.status_code} saat sinkronisasi restock SunMart "
+            f"(offset={offset}, limit={page_limit}){suffix}"
+        )
+        logger.error("%s", err_msg)
+        return {
+            "success": False,
+            "pages": pages_completed,
+            "done": last_done,
+            "total": total_items,
+            "last_offset": offset,
+            "final_limit": page_limit,
+            "error": err_msg,
+        }
+    except Exception as exc:
+        err_msg = (
+            f"Gagal sinkronisasi restock ke backend SunMart "
+            f"(offset={offset}, limit={page_limit}): {exc}"
+        )
+        logger.error("%s", err_msg)
+        return {
+            "success": False,
+            "pages": pages_completed,
+            "done": last_done,
+            "total": total_items,
+            "last_offset": offset,
+            "final_limit": page_limit,
+            "error": err_msg,
+        }
+    finally:
+        if owns_client:
+            http.close()

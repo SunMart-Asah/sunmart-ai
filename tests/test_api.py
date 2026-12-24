@@ -680,3 +680,212 @@ def test_restock_export_excel_endpoint_sheets_and_filter(client: TestClient, mon
     wb_prio = load_workbook(io.BytesIO(res_prio.content))
     assert wb_prio["Restock Prioritas"].max_row == 2
     assert wb_prio["Forecast 7 Hari"].max_row == 4
+
+
+def test_trigger_sunmart_restock_sync_pagination_504_retry_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    import logging
+    from sunmart_api.services.forecast_sync import trigger_sunmart_restock_sync
+
+    monkeypatch.setenv("BACKEND_API_BASE_URL", "https://sun-mart-capstone.vercel.app/api")
+    monkeypatch.setenv("BACKEND_SERVICE_TOKEN", "fs-sync-secret")
+
+    # 1) Multi-page pagination until next_offset=None + origin_date only on offset=0
+    seen_calls: list[dict] = []
+    seen_timeouts: list[float | None] = []
+    real_client = httpx.Client
+
+    def make_client(transport_fn):
+        def _factory(**kw):
+            seen_timeouts.append(kw.get("timeout"))
+            return real_client(transport=httpx.MockTransport(transport_fn), **kw)
+
+        return _factory
+
+    def paged_handler(req: httpx.Request) -> httpx.Response:
+        assert req.method == "POST"
+        assert req.url.host == "sun-mart-capstone.vercel.app"
+        assert req.url.path == "/api/restock/ai/sync"
+        assert "/restock/ai/forecast" not in req.url.path
+        assert "/restock/ai/refresh" not in req.url.path
+        assert req.headers.get("x-api-key") == "fs-sync-secret"
+        assert req.headers.get("content-type", "").startswith("application/json")
+        body = json.loads(req.content)
+        seen_calls.append(body)
+        if body["offset"] == 0:
+            return httpx.Response(200, json={"offset": 0, "done": 1000, "total": 2200, "next_offset": 1000})
+        if body["offset"] == 1000:
+            return httpx.Response(200, json={"offset": 1000, "done": 2000, "total": 2200, "next_offset": 2000})
+        return httpx.Response(200, json={"offset": 2000, "done": 2200, "total": 2200, "next_offset": None})
+
+    monkeypatch.setattr(httpx, "Client", make_client(paged_handler))
+    with caplog.at_level(logging.INFO, logger="sunmart_api.services.forecast_sync"):
+        ok_out = trigger_sunmart_restock_sync(origin_date=date(2026, 12, 21))
+
+    assert seen_timeouts == [120.0]
+    assert ok_out["success"] is True
+    assert ok_out["pages"] == 3
+    assert ok_out["done"] == 2200
+    assert ok_out["total"] == 2200
+    assert seen_calls == [
+        {"offset": 0, "limit": 1000, "origin_date": "2026-12-21"},
+        {"offset": 1000, "limit": 1000},
+        {"offset": 2000, "limit": 1000},
+    ]
+    assert "offset=0 done=1000 total=2200 next_offset=1000" in caplog.text
+    assert "offset=2000 done=2200 total=2200 next_offset=None" in caplog.text
+
+    # 2) HTTP 504 shrinks limit (1000 -> 500 -> 250) and retries the same offset
+    retry_calls: list[dict] = []
+
+    def retry_504_handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/api/restock/ai/sync"
+        body = json.loads(req.content)
+        retry_calls.append(body)
+        if body["offset"] == 0 and body["limit"] > 250:
+            return httpx.Response(504, text="Gateway Timeout")
+        if body["offset"] == 0:
+            return httpx.Response(200, json={"done": 250, "total": 450, "next_offset": 250})
+        return httpx.Response(200, json={"done": 450, "total": 450, "next_offset": None})
+
+    monkeypatch.setenv("BACKEND_API_BASE_URL", "https://sun-mart-capstone.vercel.app")
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(retry_504_handler), **kw))
+    retry_out = trigger_sunmart_restock_sync(origin_date="2026-12-21")
+    assert retry_out["success"] is True
+    assert retry_out["final_limit"] == 250
+    assert retry_out["pages"] == 2
+    assert retry_calls == [
+        {"offset": 0, "limit": 1000, "origin_date": "2026-12-21"},
+        {"offset": 0, "limit": 500, "origin_date": "2026-12-21"},
+        {"offset": 0, "limit": 250, "origin_date": "2026-12-21"},
+        {"offset": 250, "limit": 250},
+    ]
+
+    # 3) Persistent 504 stops once limit <= 50 and returns failure without raising
+    always_504_limits: list[int] = []
+
+    def always_504_handler(req: httpx.Request) -> httpx.Response:
+        always_504_limits.append(json.loads(req.content)["limit"])
+        return httpx.Response(504, text="Upstream Timeout")
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(always_504_handler), **kw))
+    caplog.clear()
+    fail_504 = trigger_sunmart_restock_sync()
+    assert fail_504["success"] is False
+    assert always_504_limits == [1000, 500, 250, 125, 62, 31]
+    assert "HTTP 504" in caplog.text
+
+    # 4) Non-504 HTTP error & network timeout are caught and logged without raising
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(lambda req: httpx.Response(500, text="Server err")), **kw),
+    )
+    caplog.clear()
+    fail_500 = trigger_sunmart_restock_sync()
+    assert fail_500["success"] is False
+    assert "HTTP 500" in fail_500["error"]
+    assert "HTTP 500" in caplog.text
+
+    def timeout_handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=req)
+
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(timeout_handler), **kw),
+    )
+    caplog.clear()
+    fail_net = trigger_sunmart_restock_sync()
+    assert fail_net["success"] is False
+    assert "timed out" in fail_net["error"]
+    assert "timed out" in caplog.text
+
+
+def test_scheduled_monday_tick_calls_restock_sync_after_locks_released(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+):
+    from datetime import datetime
+    from sunmart_api.services import forecast_sync, scheduler
+
+    monkeypatch.setenv("FORECAST_SCHEDULE_PATH", str(tmp_path / "forecast_schedule.json"))
+    monkeypatch.setenv("BACKEND_API_BASE_URL", "https://sun-mart-capstone.vercel.app/api")
+    monkeypatch.setenv("BACKEND_SERVICE_TOKEN", "fs-sched-key")
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_sched")
+
+    mon_due = datetime(2026, 12, 21, 6, 5, tzinfo=forecast_sync.WIB_TZ)
+    as_of = date(2026, 12, 20)
+    monkeypatch.setattr(forecast_sync, "yesterday_wib", lambda: as_of)
+    sales_rows = [{"date": str(as_of - timedelta(days=d)), "sku": "00123", "qty": 4} for d in range(20)]
+
+    backend_sync_calls: list[dict] = []
+    notifications: list[str] = []
+    fail_ml_sales = False
+    fail_restock_sync = True  # Must NOT cause forecast schedule state to fail
+    real_client = httpx.Client
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/ml/products":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "product_id": 1,
+                            "sku": "00123",
+                            "barcode": "",
+                            "name": "Gula Senin",
+                            "category": "Sembako",
+                            "price": "12000",
+                            "current_stock": 1.0,
+                            "min_stock": 5.0,
+                        }
+                    ],
+                    "total": 1,
+                },
+            )
+        if req.url.path == "/api/ml/sales":
+            if fail_ml_sales:
+                return httpx.Response(500, text="ml sales down")
+            return httpx.Response(200, json={"items": sales_rows, "total": len(sales_rows), "page": 1, "size": 10000})
+        if req.url.path == "/rest/v1/forecasts":
+            return httpx.Response(201, json=[{"id": 91, "origin_date": "2026-12-21"}])
+        if req.url.path == "/rest/v1/forecast_items":
+            return httpx.Response(201, json=[])
+        if req.url.path == "/api/restock/ai/sync":
+            assert not forecast_sync._SYNC_LOCK.locked()
+            assert not scheduler._STATE_LOCK.locked()
+            assert req.headers.get("x-api-key") == "fs-sched-key"
+            backend_sync_calls.append(json.loads(req.content))
+            if fail_restock_sync:
+                return httpx.Response(500, text="fs sync failed")
+            return httpx.Response(200, json={"done": 1, "total": 1, "next_offset": None})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+
+    # 1) Forecast succeeds + FS backend sync returns 500 -> locks released, sync called, forecast status stays success
+    ran = scheduler.run_scheduled_tick(now=mon_due, notifier=notifications.append)
+    assert ran is True
+    assert backend_sync_calls == [{"offset": 0, "limit": 1000, "origin_date": "2026-12-21"}]
+    state = scheduler.load_schedule()
+    assert state["last_status"] == "success"
+    assert state["last_origin_date"] == "2026-12-21"
+    assert state["last_error"] is None
+    assert notifications and "Terjadwal Otomatis" in notifications[-1]
+
+    # 2) Forecast fails -> /api/restock/ai/sync must NOT be called
+    backend_sync_calls.clear()
+    fail_ml_sales = True
+    fail_restock_sync = False
+    tue_sched = scheduler.update_schedule(day_of_week="tue", now=mon_due)
+    assert tue_sched["day_of_week"] == "tue"
+    tue_due = datetime(2026, 12, 22, 6, 5, tzinfo=forecast_sync.WIB_TZ)
+    assert scheduler.run_scheduled_tick(now=tue_due, notifier=notifications.append) is True
+    assert backend_sync_calls == []
+    assert scheduler.load_schedule()["last_status"] == "error"
+    assert "Auto-forecast terjadwal gagal" in notifications[-1]

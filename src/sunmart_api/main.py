@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import logging
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
@@ -23,8 +24,20 @@ from sunmart_api.services.scheduler import scheduler_loop
 from sunmart_channels.telegram.bot import sync_telegram_commands
 
 
+def _configure_app_logging() -> None:
+    """Ensure `sunmart_api.*` INFO/WARNING/ERROR logs surface under uvicorn while preserving pytest capture."""
+    app_logger = logging.getLogger("sunmart_api")
+    if app_logger.level == logging.NOTSET:
+        app_logger.setLevel(logging.INFO)
+    if not app_logger.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s:     [%(name)s] %(message)s"))
+        app_logger.addHandler(handler)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _configure_app_logging()
     load_dotenv(REPO_ROOT / ".env")
     cfg = load_config()
     app.state.cfg = cfg
