@@ -312,7 +312,23 @@ def trigger_sunmart_restock_sync(
             if offset == 0 and origin_str:
                 payload["origin_date"] = origin_str
 
-            resp = http.post(url, headers=headers, json=payload, timeout=timeout_seconds)
+            try:
+                resp = http.post(url, headers=headers, json=payload, timeout=timeout_seconds)
+            except httpx.TimeoutException as exc:
+                if page_limit > RESTOCK_SYNC_MIN_LIMIT_RETRY:
+                    next_limit = page_limit // 2
+                    logger.warning(
+                        "Timeout saat sinkronisasi restock SunMart (offset=%s, limit=%s): %s; "
+                        "mengulang offset yang sama dengan limit=%s.",
+                        offset,
+                        page_limit,
+                        exc,
+                        next_limit,
+                    )
+                    page_limit = next_limit
+                    continue
+                raise
+
             if resp.status_code == 504 and page_limit > RESTOCK_SYNC_MIN_LIMIT_RETRY:
                 next_limit = page_limit // 2
                 logger.warning(

@@ -777,7 +777,23 @@ def test_trigger_sunmart_restock_sync_pagination_504_retry_and_errors(
     assert always_504_limits == [1000, 500, 250, 125, 62, 31]
     assert "HTTP 504" in caplog.text
 
-    # 4) Non-504 HTTP error & network timeout are caught and logged without raising
+    # 4) ReadTimeout shrinks limit (1000 -> 500) and retries; persistent ReadTimeout stops once limit <= 50
+    timeout_retry_limits: list[int] = []
+
+    def timeout_then_ok_handler(req: httpx.Request) -> httpx.Response:
+        lim = json.loads(req.content)["limit"]
+        timeout_retry_limits.append(lim)
+        if lim > 500:
+            raise httpx.ReadTimeout("The read operation timed out", request=req)
+        return httpx.Response(200, json={"done": 500, "total": 500, "next_offset": None})
+
+    monkeypatch.setattr(httpx, "Client", make_client(timeout_then_ok_handler))
+    ok_after_timeout = trigger_sunmart_restock_sync(origin_date="2026-12-21")
+    assert ok_after_timeout["success"] is True
+    assert ok_after_timeout["final_limit"] == 500
+    assert timeout_retry_limits == [1000, 500]
+
+    # 5) Non-504 HTTP error & persistent network timeout are caught and logged without raising
     monkeypatch.setattr(
         httpx,
         "Client",
@@ -789,7 +805,10 @@ def test_trigger_sunmart_restock_sync_pagination_504_retry_and_errors(
     assert "HTTP 500" in fail_500["error"]
     assert "HTTP 500" in caplog.text
 
+    always_timeout_limits: list[int] = []
+
     def timeout_handler(req: httpx.Request) -> httpx.Response:
+        always_timeout_limits.append(json.loads(req.content)["limit"])
         raise httpx.ReadTimeout("timed out", request=req)
 
     monkeypatch.setattr(
@@ -800,6 +819,7 @@ def test_trigger_sunmart_restock_sync_pagination_504_retry_and_errors(
     caplog.clear()
     fail_net = trigger_sunmart_restock_sync()
     assert fail_net["success"] is False
+    assert always_timeout_limits == [1000, 500, 250, 125, 62, 31]
     assert "timed out" in fail_net["error"]
     assert "timed out" in caplog.text
 
