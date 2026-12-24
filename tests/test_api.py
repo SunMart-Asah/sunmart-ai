@@ -722,7 +722,7 @@ def test_trigger_sunmart_restock_sync_pagination_504_retry_and_errors(
 
     monkeypatch.setattr(httpx, "Client", make_client(paged_handler))
     with caplog.at_level(logging.INFO, logger="sunmart_api.services.forecast_sync"):
-        ok_out = trigger_sunmart_restock_sync(origin_date=date(2026, 12, 21))
+        ok_out = trigger_sunmart_restock_sync(origin_date=date(2026, 12, 21), limit=1000)
 
     assert seen_timeouts == [120.0]
     assert ok_out["success"] is True
@@ -752,7 +752,7 @@ def test_trigger_sunmart_restock_sync_pagination_504_retry_and_errors(
 
     monkeypatch.setenv("BACKEND_API_BASE_URL", "https://sun-mart-capstone.vercel.app")
     monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(retry_504_handler), **kw))
-    retry_out = trigger_sunmart_restock_sync(origin_date="2026-12-21")
+    retry_out = trigger_sunmart_restock_sync(origin_date="2026-12-21", limit=1000)
     assert retry_out["success"] is True
     assert retry_out["final_limit"] == 250
     assert retry_out["pages"] == 2
@@ -772,7 +772,7 @@ def test_trigger_sunmart_restock_sync_pagination_504_retry_and_errors(
 
     monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(always_504_handler), **kw))
     caplog.clear()
-    fail_504 = trigger_sunmart_restock_sync()
+    fail_504 = trigger_sunmart_restock_sync(limit=1000)
     assert fail_504["success"] is False
     assert always_504_limits == [1000, 500, 250, 125, 62, 31]
     assert "HTTP 504" in caplog.text
@@ -788,7 +788,7 @@ def test_trigger_sunmart_restock_sync_pagination_504_retry_and_errors(
         return httpx.Response(200, json={"done": 500, "total": 500, "next_offset": None})
 
     monkeypatch.setattr(httpx, "Client", make_client(timeout_then_ok_handler))
-    ok_after_timeout = trigger_sunmart_restock_sync(origin_date="2026-12-21")
+    ok_after_timeout = trigger_sunmart_restock_sync(origin_date="2026-12-21", limit=1000)
     assert ok_after_timeout["success"] is True
     assert ok_after_timeout["final_limit"] == 500
     assert timeout_retry_limits == [1000, 500]
@@ -817,11 +817,39 @@ def test_trigger_sunmart_restock_sync_pagination_504_retry_and_errors(
         lambda **kw: real_client(transport=httpx.MockTransport(timeout_handler), **kw),
     )
     caplog.clear()
-    fail_net = trigger_sunmart_restock_sync()
+    fail_net = trigger_sunmart_restock_sync(limit=1000)
     assert fail_net["success"] is False
     assert always_timeout_limits == [1000, 500, 250, 125, 62, 31]
     assert "timed out" in fail_net["error"]
     assert "timed out" in caplog.text
+
+    # 6) Default limit is 125 and _RESTOCK_SYNC_LOCK prevents overlapping sync runs
+    from sunmart_api.services import forecast_sync
+
+    default_limits: list[int] = []
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: real_client(
+            transport=httpx.MockTransport(
+                lambda req: (
+                    default_limits.append(json.loads(req.content)["limit"])
+                    or httpx.Response(200, json={"done": 10, "total": 10, "next_offset": None})
+                )
+            ),
+            **kw,
+        ),
+    )
+    default_out = trigger_sunmart_restock_sync()
+    assert default_out["success"] is True
+    assert default_limits == [125]
+
+    assert forecast_sync._RESTOCK_SYNC_LOCK.acquire(blocking=False)
+    try:
+        busy_out = trigger_sunmart_restock_sync()
+        assert busy_out["success"] is False and busy_out["busy"] is True
+    finally:
+        forecast_sync._RESTOCK_SYNC_LOCK.release()
 
 
 def test_scheduled_monday_tick_calls_restock_sync_after_locks_released(
@@ -890,7 +918,7 @@ def test_scheduled_monday_tick_calls_restock_sync_after_locks_released(
     # 1) Forecast succeeds + FS backend sync returns 500 -> locks released, sync called, forecast status stays success
     ran = scheduler.run_scheduled_tick(now=mon_due, notifier=notifications.append)
     assert ran is True
-    assert backend_sync_calls == [{"offset": 0, "limit": 1000, "origin_date": "2026-12-21"}]
+    assert backend_sync_calls == [{"offset": 0, "limit": 125, "origin_date": "2026-12-21"}]
     state = scheduler.load_schedule()
     assert state["last_status"] == "success"
     assert state["last_origin_date"] == "2026-12-21"
@@ -902,7 +930,7 @@ def test_scheduled_monday_tick_calls_restock_sync_after_locks_released(
     fail_restock_sync = False
     manual_res = _unwrap_ok(client.post("/forecast/sync", json={"as_of_date": "2026-12-20"}))
     assert manual_res["saved_to_store"] is True
-    assert backend_sync_calls == [{"offset": 0, "limit": 1000, "origin_date": "2026-12-21"}]
+    assert backend_sync_calls == [{"offset": 0, "limit": 125, "origin_date": "2026-12-21"}]
 
     # 3) Forecast fails -> /api/restock/ai/sync must NOT be called
     backend_sync_calls.clear()

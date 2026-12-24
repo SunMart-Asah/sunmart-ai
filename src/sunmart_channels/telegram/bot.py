@@ -1,7 +1,9 @@
 """Thin Telegram bot adapter sharing `ask_agent` orchestrator with Web."""
 from __future__ import annotations
 
+from collections import deque
 from datetime import date
+import logging
 import threading
 import time
 from typing import Any
@@ -18,7 +20,11 @@ from sunmart_api.services.chat_store import (
     save_chat_exchange,
 )
 from sunmart_api.services.excel_export import generate_restock_export
-from sunmart_api.services.forecast_sync import format_sync_summary_text, sync_and_run_forecast
+from sunmart_api.services.forecast_sync import (
+    _SYNC_LOCK,
+    format_sync_summary_text,
+    sync_and_run_forecast,
+)
 from sunmart_api.services.scheduler import (
     format_schedule_text,
     get_schedule_status,
@@ -39,6 +45,30 @@ TELEGRAM_MAX_LEN = 4000
 _PENDING_LABEL_TTL_SECONDS = 600.0
 _PENDING_LOCK = threading.Lock()
 _PENDING_USER_LABELS: dict[tuple[str, str], tuple[float, str]] = {}
+_SEEN_UPDATES_LOCK = threading.Lock()
+_SEEN_UPDATE_IDS: deque[int] = deque(maxlen=500)
+logger = logging.getLogger(__name__)
+
+
+def clear_seen_updates() -> None:
+    """Clear recent Telegram update_id deduplication cache (useful in tests)."""
+    with _SEEN_UPDATES_LOCK:
+        _SEEN_UPDATE_IDS.clear()
+
+
+def _mark_update_seen(update_id: Any) -> bool:
+    """Return True if this Telegram update_id was already seen (duplicate webhook retry)."""
+    if update_id is None:
+        return False
+    try:
+        uid = int(update_id)
+    except (TypeError, ValueError):
+        return False
+    with _SEEN_UPDATES_LOCK:
+        if uid in _SEEN_UPDATE_IDS:
+            return True
+        _SEEN_UPDATE_IDS.append(uid)
+        return False
 
 PUBLIC_BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "start", "description": "Mulai dan cek ringkasan asisten Sun Mart"},
@@ -194,18 +224,63 @@ def _handle_schedule_command(tokens: list[str]) -> str:
     return "Perintah jadwal tidak dikenali.\nContoh: /schedule | /schedule weekly mon 06:00 | /schedule daily 05:30 | /schedule off | /schedule on"
 
 
+def _parse_sync_target_date(tokens: list[str]) -> date | None:
+    if len(tokens) < 2:
+        return None
+    return date.fromisoformat(tokens[1].strip())
+
+
+def _run_sync_and_notify(
+    chat_id: str,
+    target_date: date | None,
+    cfg: dict[str, Any] | None,
+    model_bundle: dict[str, Any] | None,
+    client: httpx.Client | None,
+) -> None:
+    try:
+        summary = sync_and_run_forecast(
+            as_of_date=target_date,
+            cfg=cfg,
+            model_bundle=model_bundle,
+            client=client,
+        )
+        msg = truncate_telegram_text(format_sync_summary_text(summary, trigger_label="Manual Telegram"))
+    except (ValueError, RuntimeError) as exc:
+        msg = f"Sinkronisasi forecast gagal: {exc}"
+    except Exception as exc:
+        logger.error("Error tak terduga saat /sync_forecast latar belakang: %s", exc)
+        msg = f"Sinkronisasi forecast gagal: {exc}"
+
+    try:
+        send_telegram_message(chat_id, msg, client=client)
+    except Exception as exc:
+        logger.error("Gagal mengirim hasil /sync_forecast ke Telegram (%s): %s", chat_id, exc)
+
+
 def _handle_sync_command(
     tokens: list[str],
     cfg: dict[str, Any] | None,
     model_bundle: dict[str, Any] | None,
     client: httpx.Client | None,
+    chat_id: str | None = None,
+    run_async: bool = False,
 ) -> str:
-    target_date: date | None = None
-    if len(tokens) >= 2:
-        try:
-            target_date = date.fromisoformat(tokens[1].strip())
-        except ValueError:
-            return "Format tanggal salah. Gunakan YYYY-MM-DD (mis. /sync_forecast 2026-12-16)."
+    try:
+        target_date = _parse_sync_target_date(tokens)
+    except ValueError:
+        return "Format tanggal salah. Gunakan YYYY-MM-DD (mis. /sync_forecast 2026-12-16)."
+
+    if _SYNC_LOCK.locked():
+        return "Sinkronisasi forecast sedang berjalan. Tunggu hingga selesai sebelum memulai lagi."
+
+    if run_async and chat_id:
+        worker = threading.Thread(
+            target=_run_sync_and_notify,
+            args=(chat_id, target_date, cfg, model_bundle, client),
+            daemon=True,
+        )
+        worker.start()
+        return "Sinkronisasi forecast dimulai di latar belakang. Ringkasan hasil akan dikirim setelah selesai."
 
     try:
         summary = sync_and_run_forecast(
@@ -528,6 +603,9 @@ def handle_telegram_update(
     model_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Process one Telegram Update object with role checks, inline callbacks, and shared orchestrator."""
+    if _mark_update_seen(update.get("update_id")):
+        return {"handled": False, "reason": "duplicate_update"}
+
     cb = update.get("callback_query")
     if cb:
         return _handle_callback_query(cb, client=client, send_reply=send_reply)
@@ -622,7 +700,14 @@ def handle_telegram_update(
             reply = "Maaf, perintah ini khusus admin Sun Mart terdaftar."
         elif cmd == "/sync_forecast":
             reply = truncate_telegram_text(
-                _handle_sync_command(tokens, cfg=cfg, model_bundle=model_bundle, client=client)
+                _handle_sync_command(
+                    tokens,
+                    cfg=cfg,
+                    model_bundle=model_bundle,
+                    client=client,
+                    chat_id=chat_id,
+                    run_async=send_reply,
+                )
             )
         elif cmd == "/schedule":
             reply = truncate_telegram_text(_handle_schedule_command(tokens))

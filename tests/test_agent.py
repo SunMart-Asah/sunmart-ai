@@ -23,7 +23,7 @@ from sunmart_api.services.scheduler import (
     update_schedule,
 )
 from sunmart_api.services.telegram_user_store import clear_telegram_users_cache
-from sunmart_channels.telegram.bot import sync_telegram_commands, truncate_telegram_text
+from sunmart_channels.telegram.bot import clear_seen_updates, sync_telegram_commands, truncate_telegram_text
 
 TEST_API_KEY = "test-sunmart-key"
 TEST_TG_SECRET = "test-tg-secret"
@@ -59,10 +59,13 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.delenv("TELEGRAM_ADMIN_CHAT_IDS", raising=False)
     clear_products_cache()
     clear_telegram_users_cache()
+    clear_seen_updates()
     with TestClient(app) as tc:
         tc.headers.update({"X-API-Key": TEST_API_KEY})
         yield tc
     clear_products_cache()
+    clear_telegram_users_cache()
+    clear_seen_updates()
     clear_telegram_users_cache()
 
 
@@ -731,15 +734,32 @@ def test_scheduler_persistence_due_window_and_admin_telegram_controls(
     rescheduled = update_schedule(hour=9, minute=0, now=wed_due)
     assert rescheduled["last_run_date_wib"] is None
 
-    # Admin manual /sync_forecast command
+    # Admin manual /sync_forecast command (returns immediate ack and sends summary asynchronously)
+    before_tg = len(sent_tg)
     admin_sync = client.post(
         "/telegram/webhook",
         headers=tg_headers,
-        json={"message": {"chat": {"id": 12345}, "text": "/sync_forecast 2026-12-15"}},
+        json={"update_id": 9001, "message": {"chat": {"id": 12345}, "text": "/sync_forecast 2026-12-15"}},
     )
     assert admin_sync.status_code == 200
-    assert "Manual Telegram" in admin_sync.json()["data"]["reply"]
-    assert "Gula Auto" in admin_sync.json()["data"]["reply"]
+    assert "dimulai di latar belakang" in admin_sync.json()["data"]["reply"]
+
+    # Duplicate webhook retry with same update_id must be ignored immediately
+    dup_sync = client.post(
+        "/telegram/webhook",
+        headers=tg_headers,
+        json={"update_id": 9001, "message": {"chat": {"id": 12345}, "text": "/sync_forecast 2026-12-15"}},
+    )
+    assert dup_sync.status_code == 200
+    assert dup_sync.json()["data"]["reason"] == "duplicate_update"
+
+    import time
+
+    deadline = time.monotonic() + 5.0
+    while len(sent_tg) < before_tg + 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert "Manual Telegram" in sent_tg[-1]["text"]
+    assert "Gula Auto" in sent_tg[-1]["text"]
 
     # 4) Admin natural chat gets 6 tool declarations & updates schedule via Gemini tool call
     admin_chat = client.post(

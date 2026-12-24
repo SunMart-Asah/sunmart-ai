@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone, tzinfo
 import logging
+import os
 import threading
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -23,7 +24,8 @@ from sunmart_api.services.restock import (
 
 SALES_PAGE_SIZE = 10000
 MAX_SALES_PAGES = 200
-RESTOCK_SYNC_DEFAULT_LIMIT = 1000
+RESTOCK_SYNC_DEFAULT_LIMIT = 125
+RESTOCK_SYNC_MAX_LIMIT = 1000
 RESTOCK_SYNC_MIN_LIMIT_RETRY = 50
 RESTOCK_SYNC_TIMEOUT_SECONDS = 120.0
 RESTOCK_SYNC_MAX_PAGES = 500
@@ -38,6 +40,7 @@ except Exception:
 _MODEL_LOCK = threading.Lock()
 _MODEL_CACHE: dict[str, dict[str, Any]] = {}
 _SYNC_LOCK = threading.Lock()
+_RESTOCK_SYNC_LOCK = threading.Lock()
 
 
 def now_wib() -> datetime:
@@ -299,39 +302,56 @@ def _backend_restock_sync_url(base_url: str) -> str:
     return f"{clean}/api/restock/ai/sync"
 
 
+def _resolve_restock_sync_limit(limit: int | None) -> int:
+    if limit is not None:
+        raw = int(limit)
+    else:
+        env_raw = os.getenv("RESTOCK_SYNC_LIMIT", "").strip()
+        try:
+            raw = int(env_raw) if env_raw else RESTOCK_SYNC_DEFAULT_LIMIT
+        except ValueError:
+            raw = RESTOCK_SYNC_DEFAULT_LIMIT
+    return min(max(1, raw), RESTOCK_SYNC_MAX_LIMIT)
+
+
 def trigger_sunmart_restock_sync(
     origin_date: date | str | None = None,
     client: httpx.Client | None = None,
     timeout_seconds: float = RESTOCK_SYNC_TIMEOUT_SECONDS,
-    limit: int = RESTOCK_SYNC_DEFAULT_LIMIT,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """Paginate `POST {backend}/api/restock/ai/sync` after forecast commit so FS updates `ai_restock`."""
-    base_url, token = backend_settings()
-    if not base_url:
-        msg = "BACKEND_API_BASE_URL belum dikonfigurasi; melewati sinkronisasi restock ke backend SunMart."
+    if not _RESTOCK_SYNC_LOCK.acquire(blocking=False):
+        msg = "Sinkronisasi restock ke backend SunMart sedang berjalan; permintaan duplikat dilewati."
         logger.warning("%s", msg)
-        return {"success": False, "skipped": True, "pages": 0, "error": msg}
+        return {"success": False, "skipped": True, "busy": True, "pages": 0, "error": msg}
 
-    url = _backend_restock_sync_url(base_url)
-    headers = {"Content-Type": "application/json", **backend_headers(token)}
-
-    origin_str: str | None = None
-    if isinstance(origin_date, datetime):
-        origin_str = origin_date.date().isoformat()
-    elif isinstance(origin_date, date):
-        origin_str = origin_date.isoformat()
-    elif isinstance(origin_date, str) and origin_date.strip():
-        origin_str = origin_date.strip()[:10]
-
+    owns_client = client is None
+    http: httpx.Client | None = None
     offset = 0
-    page_limit = min(max(1, int(limit)), RESTOCK_SYNC_DEFAULT_LIMIT)
+    page_limit = _resolve_restock_sync_limit(limit)
     pages_completed = 0
     last_done: int | None = None
     total_items: int | None = None
-
-    owns_client = client is None
-    http = client or httpx.Client(timeout=timeout_seconds)
     try:
+        base_url, token = backend_settings()
+        if not base_url:
+            msg = "BACKEND_API_BASE_URL belum dikonfigurasi; melewati sinkronisasi restock ke backend SunMart."
+            logger.warning("%s", msg)
+            return {"success": False, "skipped": True, "pages": 0, "error": msg}
+
+        url = _backend_restock_sync_url(base_url)
+        headers = {"Content-Type": "application/json", **backend_headers(token)}
+
+        origin_str: str | None = None
+        if isinstance(origin_date, datetime):
+            origin_str = origin_date.date().isoformat()
+        elif isinstance(origin_date, date):
+            origin_str = origin_date.isoformat()
+        elif isinstance(origin_date, str) and origin_date.strip():
+            origin_str = origin_date.strip()[:10]
+
+        http = client or httpx.Client(timeout=timeout_seconds)
         for _ in range(RESTOCK_SYNC_MAX_PAGES):
             payload: dict[str, Any] = {"offset": offset, "limit": page_limit}
             if offset == 0 and origin_str:
@@ -454,5 +474,6 @@ def trigger_sunmart_restock_sync(
             "error": err_msg,
         }
     finally:
-        if owns_client:
+        if owns_client and http is not None:
             http.close()
+        _RESTOCK_SYNC_LOCK.release()
